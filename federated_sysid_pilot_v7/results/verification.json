@@ -1,0 +1,7 @@
+{
+  "cases": 2688,
+  "test_flights": 480,
+  "direct_prediction_max_mse_error": 1.6653345369377348e-16,
+  "primary_sets_per_controller": 224,
+  "locked_artifacts": true
+}

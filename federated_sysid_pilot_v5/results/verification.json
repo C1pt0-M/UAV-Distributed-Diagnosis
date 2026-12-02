@@ -1,0 +1,32 @@
+{
+  "locked_artifacts": 7,
+  "split_counts": {
+    "train": 2880,
+    "test": 300,
+    "reference": 240
+  },
+  "development_cases": 2800,
+  "heldout_cases": 2800,
+  "fixed_v4_max_probability_error": 1.1102230246251565e-16,
+  "full_flight_max_mse_error": 1.6761765586625899e-16,
+  "sampled_pooled_arx_max_parameter_error": 1.5491774529863278e-13,
+  "device_roles": [
+    "D",
+    "E",
+    "F",
+    "G",
+    "H"
+  ],
+  "methods": [
+    "Local",
+    "Federated",
+    "Personalized",
+    "Yaw personalized",
+    "variance",
+    "spectrum",
+    "physics",
+    "v4",
+    "v4_calibrated",
+    "v4_physics"
+  ]
+}

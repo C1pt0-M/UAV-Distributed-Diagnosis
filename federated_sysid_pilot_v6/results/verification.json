@@ -1,0 +1,17 @@
+{
+  "heldout": 2688,
+  "test_flights": 480,
+  "development": 2240,
+  "heldout_hardware": [
+    "P",
+    "Q",
+    "R",
+    "S"
+  ],
+  "paired_controllers": [
+    "base",
+    "alt"
+  ],
+  "direct_mse_max_error": 6.933472893044801e-17,
+  "locked": true
+}

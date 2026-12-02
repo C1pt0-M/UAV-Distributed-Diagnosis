@@ -1,0 +1,10 @@
+{
+  "settings": 288,
+  "flight_model_scores": 112320,
+  "matched_train_groups": 64,
+  "independent_test_flights": 60,
+  "replayed_devices": 4,
+  "max_archive_error": 2.9802258882938304e-08,
+  "max_central_fed_prediction_error": 5.717648576819556e-15,
+  "max_central_fed_coefficient_error": 1.5137543996068814e-13
+}

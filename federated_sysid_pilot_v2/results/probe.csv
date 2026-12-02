@@ -1,0 +1,5 @@
+device,yaw_response_rms_difference
+target,0.0
+low,0.01440052311670859
+medium,0.02648627841247068
+high,0.03669613175627093

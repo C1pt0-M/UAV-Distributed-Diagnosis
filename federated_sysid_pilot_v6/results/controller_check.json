@@ -1,0 +1,10 @@
+{
+  "paired_yaw_trace_difference_rms": {
+    "P": 0.015237298166106852,
+    "Q": 0.018603147373802153,
+    "R": 0.017521113265556568,
+    "S": 0.016584364484866436
+  },
+  "dev_matched_accept_count": 509,
+  "distinct_training_seeds_per_case": 8
+}

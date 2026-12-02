@@ -1,0 +1,8 @@
+{
+  "cases": 5616,
+  "methods": 10,
+  "flight_scores": 3369600,
+  "max_abs_mse_error": 2.0816681711721685e-16,
+  "development_cases": 3744,
+  "central_fed_max_coefficient_diff": 2.8226726511704214e-13
+}
