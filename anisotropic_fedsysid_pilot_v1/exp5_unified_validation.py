@@ -19,11 +19,12 @@ import pandas as pd
 from sklearn.metrics import roc_auc_score
 from threadpoolctl import threadpool_limits
 
-ROOT = Path(r"D:\UAV-Distributed-Diagnosis")
+import tempfile
+PILOT_DIR = Path(__file__).resolve().parent
+ROOT = PILOT_DIR.parent
 V7_DIR = ROOT / "federated_sysid_pilot_v7"
 V7_RES = V7_DIR / "results"
-PILOT_DIR = ROOT / "anisotropic_fedsysid_pilot_v1"
-SCRATCH = Path(r"C:\Users\23119\.gemini\antigravity-cli\brain\401003b5-9a26-4e88-9bc2-c084d0d3bdfe\scratch")
+SCRATCH = Path(tempfile.gettempdir()) / "iv_afedsysid_scratch"
 SCRATCH.mkdir(parents=True, exist_ok=True)
 
 sys.path.insert(0, str(V7_DIR))

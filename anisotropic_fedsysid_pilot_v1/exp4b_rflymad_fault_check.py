@@ -24,11 +24,14 @@ from scipy.optimize import minimize_scalar
 from sklearn.metrics import roc_auc_score
 from threadpoolctl import threadpool_limits
 
-BASE_DATA = Path("D:/UAV-Data/causal_input_v1")
-ROOT = Path("D:/UAV-Distributed-Diagnosis")
+import os
+import tempfile
+BASE_DATA = Path(os.environ.get("RFLYMAD_DATA_DIR", "D:/UAV-Data/causal_input_v1"))
+PILOT_DIR = Path(__file__).resolve().parent
+ROOT = PILOT_DIR.parent
 AUDIT = ROOT / "rflymad_dynamics_audit_v1"
 VAL_SPLIT = ROOT / "async_donor_pilot_v1" / "split.csv"
-SCRATCH = Path(r"C:\Users\23119\.gemini\antigravity-cli\brain\401003b5-9a26-4e88-9bc2-c084d0d3bdfe\scratch")
+SCRATCH = Path(tempfile.gettempdir()) / "iv_afedsysid_scratch"
 SCRATCH.mkdir(parents=True, exist_ok=True)
 
 RIDGE = 1e-3

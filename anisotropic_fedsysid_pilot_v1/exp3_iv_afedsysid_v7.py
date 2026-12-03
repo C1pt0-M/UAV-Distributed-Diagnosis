@@ -273,9 +273,8 @@ def main():
     df = pd.DataFrame(
         records, columns=["controller", "pool", "target", "rep", "dose", "axis", "method", "mse", "gain", "neg"]
     )
-    scratch_csv = Path(
-        r"C:\Users\23119\.gemini\antigravity-cli\brain\401003b5-9a26-4e88-9bc2-c084d0d3bdfe\scratch\exp3_iv_afedsysid_v7.csv"
-    )
+    import tempfile
+    scratch_csv = Path(tempfile.gettempdir()) / "iv_afedsysid_scratch" / "exp3_iv_afedsysid_v7.csv"
     scratch_csv.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(scratch_csv, index=False)
 

@@ -14,9 +14,9 @@ import pandas as pd
 from sklearn.metrics import roc_auc_score
 from threadpoolctl import threadpool_limits
 
-ROOT = Path(r"D:\UAV-Distributed-Diagnosis")
+PILOT_DIR = Path(__file__).resolve().parent
+ROOT = PILOT_DIR.parent
 V7_DIR = ROOT / "federated_sysid_pilot_v7"
-PILOT_DIR = ROOT / "anisotropic_fedsysid_pilot_v1"
 
 sys.path.insert(0, str(V7_DIR))
 sys.path.insert(0, str(PILOT_DIR))

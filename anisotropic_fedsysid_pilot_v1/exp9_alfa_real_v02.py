@@ -24,6 +24,7 @@ Protocol (Leave-One-Flight-Day-Out, ZERO fault training data, ZERO leakage):
   - Unseen Test    : Held-out pre-fault normal flights (SysID RMSE) + ALL 36 real mid-flight
                      physical failures (strictly causal online detection: AUROC, T2s, T5s, Delay!)
 """
+import argparse
 import sys
 import time
 from pathlib import Path
@@ -33,8 +34,9 @@ import pandas as pd
 from sklearn.metrics import roc_auc_score
 from threadpoolctl import threadpool_limits
 
-ALFA_DIR = Path(r"D:\UAV-Distributed-Diagnosis\datasets\alfa\processed")
-PILOT_DIR = Path(r"D:\UAV-Distributed-Diagnosis\anisotropic_fedsysid_pilot_v1")
+PILOT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = PILOT_DIR.parent
+DEFAULT_ALFA_DIR = REPO_ROOT / "datasets" / "alfa" / "processed"
 sys.path.insert(0, str(PILOT_DIR))
 import iv_afedsysid as iv  # noqa: E402
 import exp4a_rflysim_fault_loop as e4a  # noqa: E402
@@ -170,7 +172,7 @@ def apply_std(x, y, mu, sd, y_sd):
     return xs, ys
 
 
-def build_block(xy_list, p_diag, min_lag=5, max_lag=12, need_iv=True):
+def build_block(xy_list, p_diag, min_lag=5, max_lag=12, need_iv=True, res_source="iv"):
     x_list = [x for x, _ in xy_list]
     y_list = [y for _, y in xy_list]
     xf, yf = np.vstack(x_list), np.vstack(y_list)
@@ -178,10 +180,18 @@ def build_block(xy_list, p_diag, min_lag=5, max_lag=12, need_iv=True):
     n_out = yf.shape[1]
     G, h = xf.T @ xf, xf.T @ yf
     W = iv.solve_ridge(G, h, n, RIDGE, p_diag)
-    res_list = [y_list[i] - x_list[i] @ W for i in range(len(x_list))]
+    res_ridge = [y_list[i] - x_list[i] @ W for i in range(len(x_list))]
+    if res_source == "iv":
+        # v0.3.2 (R16): Regularized 1st-stage 2SLS/IV residuals for GMM-HAC (consistent under full-rank
+        # Gamma_ZX; finite-sample regularized approximation on 15s cold-start target flights).
+        res_hac, _ = iv.compute_first_stage_iv_residuals(x_list, y_list, RIDGE, p_diag, lag=min_lag)
+    elif res_source == "ridge":
+        res_hac = res_ridge
+    else:
+        raise ValueError(f"Unknown res_source: {res_source}")
 
     # v0.1 fixed lag
-    s2_1 = iv.hac_variance_flights(res_list, L_nw=min_lag)
+    s2_1 = iv.hac_variance_flights(res_ridge, L_nw=min_lag)
     Aj1, bj1, Sig1, th1 = [], [], [], []
     for a in range(n_out):
         Aj, bj = G / s2_1[a], h[:, a] / s2_1[a]
@@ -189,9 +199,9 @@ def build_block(xy_list, p_diag, min_lag=5, max_lag=12, need_iv=True):
         Sj = np.linalg.inv(Aj + np.diag(l0)); Sj = 0.5 * (Sj + Sj.T)
         Aj1.append(Aj); bj1.append(bj); Sig1.append(Sj); th1.append(Sj @ bj)
 
-    # v0.2 adaptive lag
-    lags = iv.select_adaptive_iv_lag(res_list, min_lag=min_lag, max_lag=max_lag)
-    s2_2 = iv.hac_variance_flights_per_axis(res_list, lags)
+    # v0.3.2 adaptive lag + decoupled Newey-West HAC
+    lags = iv.select_adaptive_iv_lag(res_hac, min_lag=min_lag, max_lag=max_lag)
+    s2_2 = iv.hac_variance_flights_per_axis(res_hac, [iv.newey_west_bandwidth(n, min_bw=L) for L in lags])
     Aj2, bj2, Sig2, th2 = [], [], [], []
     for a in range(n_out):
         Aj, bj = G / s2_2[a], h[:, a] / s2_2[a]
@@ -202,7 +212,7 @@ def build_block(xy_list, p_diag, min_lag=5, max_lag=12, need_iv=True):
     iv1, iv2 = None, None
     if need_iv:
         iv1 = iv.build_iv_compressed(x_list, y_list, s2_1, RIDGE, p_diag, lag=min_lag)
-        At2, bt2, st2, _, _ = iv.build_iv_compressed_adaptive(x_list, y_list, res_list, RIDGE, p_diag, min_lag=min_lag, max_lag=max_lag)
+        At2, bt2, st2, _, _ = iv.build_iv_compressed_adaptive(x_list, y_list, res_hac, RIDGE, p_diag, min_lag=min_lag, max_lag=max_lag)
         iv2 = (At2, bt2, st2)
     return dict(n=n, G=G, h=h, W=W, x_list=x_list, y_list=y_list,
                 s2_1=s2_1, Aj1=Aj1, bj1=bj1, Sig1=Sig1, th1=th1, iv1=iv1,
@@ -250,7 +260,7 @@ def fit_all(bt, dblks, blocks_2grp, p_diag):
     }
 
 
-def run_alfa_eval(flights, H=2, add_poison=False):
+def run_alfa_eval(flights, H=2, add_poison=False, res_source="iv"):
     d = 46
     p_diag = iv.make_penalty_diag(d, unpenalized_intercept=True)
     blocks_2grp = [list(range(1, 31)), list(range(31, 46))]
@@ -286,8 +296,8 @@ def run_alfa_eval(flights, H=2, add_poison=False):
             tgt_std = [apply_std(tgt_raw[0], tgt_raw[1], mu, sd, y_sd)]
             donor_stds = [[apply_std(x, y, mu, sd, y_sd)] for x, y in donor_raws]
 
-            bt = build_block(tgt_std, p_diag, min_lag=5, max_lag=12, need_iv=True)
-            dblks = [build_block(ds, p_diag, min_lag=5, max_lag=12, need_iv=False) for ds in donor_stds]
+            bt = build_block(tgt_std, p_diag, min_lag=5, max_lag=12, need_iv=True, res_source=res_source)
+            dblks = [build_block(ds, p_diag, min_lag=5, max_lag=12, need_iv=False, res_source=res_source) for ds in donor_stds]
             if add_poison:
                 # Inflate the last 2 poisoned donors' precision 3x (Byzantine attack on ALFA!)
                 for b in dblks[-2:]:
@@ -316,8 +326,8 @@ def run_alfa_eval(flights, H=2, add_poison=False):
                 ("FedAvg", "FedAvg", False),
                 ("FedProx", "FedProx", False),
                 ("v0.1 2Grp(Avg)", "v0.1 2Grp(Avg)", False),
-                ("v0.2 RobSum (v0.1 det)", "v0.2 AdaptRobSum", False),
-                ("v0.2 FULL (GLRT)", "v0.2 AdaptRobSum", True),
+                ("v0.3 RobSum (W-Fleet)", "v0.2 AdaptRobSum", False),
+                ("v0.3 AdaptEWMA (A3)", "v0.2 AdaptRobSum", True),
             ]
             for tag, mkey, use_v2 in det_configs:
                 Wm, Sm = models[mkey]
@@ -353,11 +363,12 @@ def run_alfa_eval(flights, H=2, add_poison=False):
                     ))
 
     tag_s = "CONTAMINATED (+2 Byzantine/Faulty Donors)" if add_poison else "CLEAN Cross-Day Real Donors"
+    res_note = "1st-stage IV (approx on 15s cold-start)" if res_source == "iv" else "pooled Ridge (approx)"
     print("\n" + "=" * 98)
-    print(f"EXP 9: CMU ALFA REAL OUTDOOR FIXED-WING BENCHMARK | H={H} ({H*50} ms) | {tag_s}")
+    print(f"EXP 9: CMU ALFA REAL OUTDOOR FIXED-WING | H={H} ({H*50} ms) | {tag_s} | res={res_note}")
     print("=" * 98)
     sdf = pd.DataFrame(sys_rows)
-    print("\n--- Part A: Held-Out Cross-Day Real 5-Channel Dynamics Prediction (Normalized RMSE) ---")
+    print("\n--- Part A: Held-Out Cross-Day Real 6-Channel Dynamics Prediction (Normalized RMSE) ---")
     print(f"{'Method':<20s} | {'Mean RMSE':>10s} | {'Gain vs Local':>14s} | {'NegTrans Days':>14s}")
     for m in ["Local (15s)", "FedAvg", "FedProx", "v0.1 2Grp(Avg)", "v0.2 AdaptRobSum"]:
         s = sdf[sdf["method"] == m]
@@ -365,7 +376,7 @@ def run_alfa_eval(flights, H=2, add_poison=False):
 
     print("\n--- Part B: Unsupervised Online Causal Fault Detection on ALL 36 Real Mid-Flight Failures ---")
     print(f"{'Method':<22s} | {'AUROC':>6s} | {'Rec@5%':>7s} | {'T2s@5%':>7s} | {'T5s@5%':>7s} | {'Delay':>6s} | {'Per-Fault AUROC (Eng/Ail/Rud/Elv)':>34s}")
-    for tag in ["Local (15s)", "FedAvg", "FedProx", "v0.1 2Grp(Avg)", "v0.2 RobSum (v0.1 det)", "v0.2 FULL (GLRT)"]:
+    for tag in ["Local (15s)", "FedAvg", "FedProx", "v0.1 2Grp(Avg)", "v0.3 RobSum (W-Fleet)", "v0.3 AdaptEWMA (A3)"]:
         recs = det_records[tag]
         npks = np.array([r["npk"] for r in recs])
         fpks = np.array([r["fpk"] for r in recs])
@@ -395,14 +406,22 @@ def run_alfa_eval(flights, H=2, add_poison=False):
 
 
 def main():
+    ap = argparse.ArgumentParser(description="Exp 9: CMU ALFA Real Outdoor Fixed-Wing Benchmark")
+    ap.add_argument("--data-dir", type=Path, default=DEFAULT_ALFA_DIR, help="Path to ALFA processed/ directory")
+    ap.add_argument("--res-source", choices=["iv", "ridge", "both"], default="iv",
+                    help="Residual source for GMM-HAC: 'iv' (1st-stage 2SLS), 'ridge' (approx), or 'both'")
+    args = ap.parse_args()
+
     t0 = time.time()
-    fdirs = sorted([x for x in ALFA_DIR.iterdir() if x.is_dir()])
+    fdirs = sorted([x for x in args.data_dir.iterdir() if x.is_dir()])
     flights = [load_alfa_flight(d) for d in fdirs]
     flights = [f for f in flights if f is not None]
     print(f"Loaded {len(flights)} labeled ALFA real outdoor flights across {len(set(f['day'] for f in flights))} flight days in {time.time()-t0:.1f}s.", flush=True)
-    run_alfa_eval(flights, H=4, add_poison=False)
-    run_alfa_eval(flights, H=4, add_poison=True)
-    run_alfa_eval(flights, H=10, add_poison=False)
+    sources = ["iv", "ridge"] if args.res_source == "both" else [args.res_source]
+    for src in sources:
+        run_alfa_eval(flights, H=4, add_poison=False, res_source=src)
+        run_alfa_eval(flights, H=4, add_poison=True, res_source=src)
+        run_alfa_eval(flights, H=10, add_poison=False, res_source=src)
     print(f"\n[Exp 9 finished in {time.time()-t0:.1f}s]", flush=True)
 
 

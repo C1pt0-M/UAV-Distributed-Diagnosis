@@ -131,22 +131,67 @@ def hac_moment_matrix_flights(Z_list, res_list, L_nw):
     return Om
 
 
+def compute_first_stage_iv_residuals(x_list, y_list, ridge, p_diag, lag=5):
+    """
+    v0.3.2 (R16): Regularized first-stage 2SLS / IV residual estimator for GMM-HAC:
+      Z = X(t - lag), X_c = X(t), Y_c = Y(t)
+      P_Z_ridge = (Z^T Z + n_iv * lam_n * P)^{-1}
+      theta_IV  = ((Z^T X_c)^T P_Z_ridge (Z^T X_c) + n_iv * lam_n * P)^{-1}
+                  * (Z^T X_c)^T P_Z_ridge (Z^T Y_c)
+    with vanishing lam_n = ridge / sqrt(n_iv).
+    Under full-rank Gamma_ZX, theta_IV is consistent for theta^o even under closed-loop EIV,
+    yielding consistent residuals res_f = y_f - x_f @ theta_IV for A3.2!
+    Under weak/zero excitation (rank-deficient Gamma_ZX), the vanishing ridge keeps the
+    inversion numerically well-conditioned (explicitly an approximate finite-sample fallback).
+    """
+    Zs, Xs, Ys = [], [], []
+    for x, y in zip(x_list, y_list):
+        if len(x) > lag:
+            Zs.append(x[:-lag])
+            Xs.append(x[lag:])
+            Ys.append(y[lag:])
+    if not Zs:
+        # Fallback if all flights are shorter than lag
+        X_all = np.vstack(x_list)
+        Y_all = np.vstack(y_list)
+        W = solve_ridge(X_all.T @ X_all, X_all.T @ Y_all, len(X_all), ridge, p_diag)
+        return [y - x @ W for x, y in zip(x_list, y_list)], W
+
+    Z = np.vstack(Zs)
+    X = np.vstack(Xs)
+    Y = np.vstack(Ys)
+    n_iv = len(Z)
+    d = Z.shape[1]
+    lam_n = float(ridge) / np.sqrt(max(float(n_iv), 1.0))
+    reg_mat = np.diag((n_iv * lam_n) * p_diag + np.where(p_diag == 0.0, 1e-12 * n_iv * lam_n, 0.0))
+
+    ZtZ = 0.5 * ((Z.T @ Z) + (Z.T @ Z).T) + reg_mat
+    ZtX = Z.T @ X
+    ZtY = Z.T @ Y
+    Pz_ZtX = np.linalg.solve(ZtZ, ZtX)
+    Pz_ZtY = np.linalg.solve(ZtZ, ZtY)
+    H_iv = ZtX.T @ Pz_ZtX
+    H_iv = 0.5 * (H_iv + H_iv.T) + reg_mat
+    W_iv = np.linalg.solve(H_iv, ZtX.T @ Pz_ZtY)
+    res_list = [y - x @ W_iv for x, y in zip(x_list, y_list)]
+    return res_list, W_iv
+
+
 def matrix_parallel_sum_psd(A, B, rtol=1e-10):
     """
-    v0.3.1 (Lemma L4 spectral-truncated symmetric PSD numerical implementation):
+    v0.3.2 (Lemma L4 spectral-truncated symmetric PSD numerical implementation):
       H(A, B) = A (A + B)^+ B
     Computed via eigendecomposition of S = A + B = Q diag(ev) Q^T:
       On the numerically active subspace (ev > rtol * max(ev)), let C = Q_+ diag(ev_+^{-1/2})
       so C^T(A+B)C = I_r. Then M = C^T A C satisfies 0 <= M <= I_r (clamped to [0, 1] against
       floating-point roundoff) and C^T B C = I_r - M commutes strictly with M, giving
       H(A, B) = K M (I_r - M) K^T with K = Q_+ diag(ev_+^{1/2}).
-    Note: Because modes with ev <= rtol * max(ev) are truncated, for severely ill-conditioned
-    matrices (cond > 1/rtol) this is a spectral-truncated PSD numerical approximation rather
-    than exact infinite-precision range intersection. Within the retained subspace it preserves:
-      1. Symmetry: H == H^T
-      2. Positive semi-definiteness: H >= 0
-      3. Commutativity: H(A, B) == H(B, A)
-      4. Bilateral Loewner upper bounds: H <= A, H <= B.
+    Numerical boundary (R1 / R19):
+      - Unconditionally guarantees symmetry (H == H^T), PSD (H >= 0), and commutativity H(A,B)==H(B,A).
+      - For severely ill-conditioned non-commuting matrices (cond > 1/rtol), spectral truncation can
+        violate the global full-space Loewner upper bound H <= A, B (verified in Test 7's 2x2
+        counterexample); exact Loewner bounds hold for the exact mathematical operator (and when no
+        positive mode is truncated). Theorem 4's order-statistic proof relies only on H >= 0.
     """
     A_s = 0.5 * (A + A.T)
     B_s = 0.5 * (B + B.T)
@@ -288,17 +333,22 @@ def build_iv_compressed_adaptive(
 
         if gmm_reg == "vanishing":
             d_dim = int(len(p_diag))
-            lam_n = float(ridge) * np.sqrt(float(d_dim * max(L_nw_a, 1)) / max(float(n_iv), 1.0))
+            hac_scale = np.sqrt(float(d_dim * max(L_nw_a, 1)) / max(float(n_iv), 1.0))
+            lam_n = float(ridge) * hac_scale
+            # R18: Strictly vanishing numerical floor on unpenalized intercept (p_diag == 0) so C_n -> I_d!
+            eps_intercept = (1e-10 * hac_scale) * max(s2_hac[a], 1e-12)
         elif gmm_reg == "fixed":
             lam_n = float(ridge)
+            eps_intercept = 1e-10 * max(s2_hac[a], 1e-12)
         else:
             raise ValueError(f"Unknown gmm_reg: {gmm_reg}")
 
         reg_diag = (lam_n * s2_hac[a]) * p_diag
-        reg_diag = np.where(p_diag == 0.0, 1e-10 * max(s2_hac[a], 1e-12), reg_diag)
+        reg_diag = np.where(p_diag == 0.0, eps_intercept, reg_diag)
         S_gmm = float(n_iv) * (Om_q + np.diag(reg_diag))
         S_gmm = 0.5 * (S_gmm + S_gmm.T)
         vals, vecs = np.linalg.eigh(S_gmm)
+        # Float64 relative safeguard (inactive asymptotically whenever cond(Omega_q) < 1e14)
         vals = np.maximum(vals, 1e-14 * max(float(np.max(vals)), 1.0))
         W_gmm = (vecs / np.sqrt(vals)) @ vecs.T
         Xt_iv = W_gmm @ ZtX

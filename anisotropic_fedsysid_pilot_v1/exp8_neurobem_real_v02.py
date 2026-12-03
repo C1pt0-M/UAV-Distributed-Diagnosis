@@ -16,6 +16,7 @@ Scenarios (ALL strictly session-disjoint — ZERO temporal overlap between targe
   N2 — Real Fleet + 2 Poisoned / Precision-Inflated Byzantine Donors (Attack 2D on REAL NeuroBEM data!)
   N3 — Cross-Regime Aerodynamic Heterogeneity (gentle target + mix of gentle/rich + extreme 15m/s racing donors)
 """
+import argparse
 import sys
 import time
 import zipfile
@@ -25,8 +26,9 @@ import numpy as np
 import pandas as pd
 from threadpoolctl import threadpool_limits
 
-ZIP_PATH = Path(r"D:\UAV-Distributed-Diagnosis\datasets\neurobem\processed_data.zip")
-PILOT_DIR = Path(r"D:\UAV-Distributed-Diagnosis\anisotropic_fedsysid_pilot_v1")
+PILOT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = PILOT_DIR.parent
+DEFAULT_ZIP_PATH = REPO_ROOT / "datasets" / "neurobem" / "processed_data.zip"
 sys.path.insert(0, str(PILOT_DIR))
 import iv_afedsysid as iv  # noqa: E402
 
@@ -35,9 +37,9 @@ OFFSET = 0.03
 STRIDE_50HZ = 8  # 400 Hz / 8 = 50 Hz (dt = 20 ms)
 
 
-def load_neurobem_sessions():
+def load_neurobem_sessions(zip_path: Path = DEFAULT_ZIP_PATH):
     """Load all 95 sessions from NeuroBEM zip downsampled cleanly to 50 Hz."""
-    z = zipfile.ZipFile(ZIP_PATH)
+    z = zipfile.ZipFile(zip_path)
     csvs = sorted([n for n in z.namelist() if n.endswith(".csv")])
     cols = ["t", "ang vel x", "ang vel y", "ang vel z",
             "mot 1", "mot 2", "mot 3", "mot 4",
@@ -117,17 +119,25 @@ def std_xy(x_list, y_list, mu, sd):
     return out_x, y_list
 
 
-def build_block(x_list, y_list, p_diag, min_lag=5, max_lag=11, need_iv=True):
+def build_block(x_list, y_list, p_diag, min_lag=5, max_lag=11, need_iv=True, res_source="iv"):
     xf = np.vstack(x_list)
     yf = np.vstack(y_list)
     n, d = xf.shape
     G = xf.T @ xf
     h = xf.T @ yf
     W = iv.solve_ridge(G, h, n, RIDGE, p_diag)
-    res_list = [y_list[i] - x_list[i] @ W for i in range(len(x_list))]
+    res_ridge = [y_list[i] - x_list[i] @ W for i in range(len(x_list))]
+    if res_source == "iv":
+        # v0.3.2 (R16): Regularized 1st-stage 2SLS/IV residuals for GMM-HAC (consistent under full-rank
+        # Gamma_ZX; finite-sample regularized approximation on low-yaw/weak-excitation target sessions).
+        res_hac, _ = iv.compute_first_stage_iv_residuals(x_list, y_list, RIDGE, p_diag, lag=min_lag)
+    elif res_source == "ridge":
+        res_hac = res_ridge
+    else:
+        raise ValueError(f"Unknown res_source: {res_source}")
 
     # v0.1 fixed L=5
-    s2_1 = iv.hac_variance_flights(res_list, L_nw=min_lag)
+    s2_1 = iv.hac_variance_flights(res_ridge, L_nw=min_lag)
     Aj1, bj1, Sig1, th1 = [], [], [], []
     for a in range(3):
         Aj = G / s2_1[a]; bj = h[:, a] / s2_1[a]
@@ -135,9 +145,9 @@ def build_block(x_list, y_list, p_diag, min_lag=5, max_lag=11, need_iv=True):
         Sj = np.linalg.inv(Aj + np.diag(l0)); Sj = 0.5 * (Sj + Sj.T)
         Aj1.append(Aj); bj1.append(bj); Sig1.append(Sj); th1.append(Sj @ bj)
 
-    # v0.2 adaptive lag + matched HAC
-    lags = iv.select_adaptive_iv_lag(res_list, min_lag=min_lag, max_lag=max_lag)
-    s2_2 = iv.hac_variance_flights_per_axis(res_list, lags)
+    # v0.3.2 adaptive lag + decoupled Newey-West HAC
+    lags = iv.select_adaptive_iv_lag(res_hac, min_lag=min_lag, max_lag=max_lag)
+    s2_2 = iv.hac_variance_flights_per_axis(res_hac, [iv.newey_west_bandwidth(n, min_bw=L) for L in lags])
     Aj2, bj2, Sig2, th2 = [], [], [], []
     for a in range(3):
         Aj = G / s2_2[a]; bj = h[:, a] / s2_2[a]
@@ -148,7 +158,7 @@ def build_block(x_list, y_list, p_diag, min_lag=5, max_lag=11, need_iv=True):
     iv1, iv2 = None, None
     if need_iv:
         iv1 = iv.build_iv_compressed(x_list, y_list, s2_1, RIDGE, p_diag, lag=min_lag)
-        At2, bt2, st2, _, _ = iv.build_iv_compressed_adaptive(x_list, y_list, res_list, RIDGE, p_diag, min_lag=min_lag, max_lag=max_lag)
+        At2, bt2, st2, _, _ = iv.build_iv_compressed_adaptive(x_list, y_list, res_hac, RIDGE, p_diag, min_lag=min_lag, max_lag=max_lag)
         iv2 = (At2, bt2, st2)
     return dict(n=n, G=G, h=h, W=W, s2_1=s2_1, Aj1=Aj1, bj1=bj1, Sig1=Sig1, th1=th1, iv1=iv1,
                 s2_2=s2_2, Aj2=Aj2, bj2=bj2, Sig2=Sig2, th2=th2, iv2=iv2, lags=lags)
@@ -159,7 +169,7 @@ def eval_rmse(W, x_list, y_list):
     return np.sqrt(np.mean(errs ** 2, axis=0))
 
 
-def make_poisoned_real_donor(segs, H, use_dmot, mu, sd, p_diag, kind="yaw_3x_inflated"):
+def make_poisoned_real_donor(segs, H, use_dmot, mu, sd, p_diag, kind="yaw_3x_inflated", res_source="iv"):
     """Create a realistic faulty/poisoned real donor (e.g., corrupted yaw actuator gain or inverted yaw + 3x precision inflation)."""
     x_list, y_list = build_arx_from_segs(segs, H=H, use_dmot=use_dmot)
     # Corrupt ONLY yaw output (real-world inverted or 3x-miscalibrated yaw torque/gyro!)
@@ -172,7 +182,7 @@ def make_poisoned_real_donor(segs, H, use_dmot, mu, sd, p_diag, kind="yaw_3x_inf
             yb[:, 2] *= -1.0
         y_bad.append(yb)
     xs, ys = std_xy(x_list, y_bad, mu, sd)
-    b = build_block(xs, ys, p_diag, need_iv=False)
+    b = build_block(xs, ys, p_diag, need_iv=False, res_source=res_source)
     if kind == "yaw_3x_inflated":
         b["G"] = b["G"] * 3.0; b["h"] = b["h"] * 3.0; b["n"] = b["n"] * 3
         for k in ["Aj1", "bj1", "Aj2", "bj2"]: b[k] = [v * 3.0 for v in b[k]]
@@ -180,7 +190,7 @@ def make_poisoned_real_donor(segs, H, use_dmot, mu, sd, p_diag, kind="yaw_3x_inf
     return b
 
 
-def run_benchmark(sess_segs, meta, H=1, use_dmot=True):
+def run_benchmark(sess_segs, meta, H=1, use_dmot=True, res_source="iv"):
     d = 43 if use_dmot else 39
     p_diag = iv.make_penalty_diag(d, unpenalized_intercept=True)
     # Exact same domain-agnostic 2-Group partition: State A (gyro + Euler quad) vs Input B (motors)
@@ -198,8 +208,13 @@ def run_benchmark(sess_segs, meta, H=1, use_dmot=True):
     # 3. Low-yaw (rank-deficient) donor clients: next 6 low-yaw sessions (indices 12..17)
     lowyaw_donor_sess = list(meta_s.iloc[12:18]["sess"])
 
+    res_note = (
+        "1st-stage regularized IV (approx on weak-yaw targets)"
+        if res_source == "iv"
+        else "pooled Ridge (finite-sample approx)"
+    )
     print(f"\n" + "=" * 96)
-    print(f"EXP 8: ETH NeuroBEM REAL QUADROTOR BENCHMARK | H={H} ({H*20} ms) | d={d} (dmot={use_dmot})")
+    print(f"EXP 8: ETH NeuroBEM REAL QUADROTOR BENCHMARK | H={H} ({H*20} ms) | d={d} | res_source={res_note}")
     print(f"Targets: 12 low-yaw real sessions (r_std {meta_s.iloc[0].r_std:.3f}..{meta_s.iloc[11].r_std:.3f} rad/s)")
     print(f"Donors : 10 rich-yaw (r_std > 0.20) + 6 low-yaw real sessions | Test: 15 unseen agile sessions")
     print("=" * 96, flush=True)
@@ -214,23 +229,23 @@ def run_benchmark(sess_segs, meta, H=1, use_dmot=True):
     te_y = [y for s in test_sess for y in raw_xy[s][1]]
 
     # Build clean donor pool: 10 rich-yaw real sessions + 6 low-yaw real sessions = 16 real donor sessions!
-    clean_donors = [build_block(*std_xy(*raw_xy[s], mu, sd), p_diag, need_iv=False)
+    clean_donors = [build_block(*std_xy(*raw_xy[s], mu, sd), p_diag, need_iv=False, res_source=res_source)
                     for s in rich_donor_sess[:10] + lowyaw_donor_sess]
-    # Also build 2 poisoned real donors from disjoint rich sessions (rich_donor_sess[10:12])!
-    p_inv = [make_poisoned_real_donor(sess_segs[rich_donor_sess[10]], H, use_dmot, mu, sd, p_diag, "yaw_invert")]
-    p_byz = [make_poisoned_real_donor(sess_segs[s], H, use_dmot, mu, sd, p_diag, "yaw_3x_inflated")
+    # Also build poisoned real donors from disjoint rich sessions (rich_donor_sess[10:13])!
+    p_inv = [make_poisoned_real_donor(sess_segs[rich_donor_sess[10]], H, use_dmot, mu, sd, p_diag, "yaw_invert", res_source=res_source)]
+    p_byz = [make_poisoned_real_donor(sess_segs[s], H, use_dmot, mu, sd, p_diag, "yaw_3x_inflated", res_source=res_source)
              for s in rich_donor_sess[10:13]]  # 3 colluding Byzantine donors!
 
     # Oracle trained on all 10 rich-yaw donor sessions combined
     ora_x = [x for s in rich_donor_sess[:10] for x in std_xy(*raw_xy[s], mu, sd)[0]]
     ora_y = [y for s in rich_donor_sess[:10] for y in raw_xy[s][1]]
-    b_ora = build_block(ora_x, ora_y, p_diag, need_iv=False)
+    b_ora = build_block(ora_x, ora_y, p_diag, need_iv=False, res_source=res_source)
     ora_r = eval_rmse(b_ora["W"], te_x, te_y)
     print(f"Reference Oracle (10 rich-yaw real sessions pooled) Test RMSE (p/q/r): "
           f"{ora_r[0]:.4f} / {ora_r[1]:.4f} / {ora_r[2]:.4f}", flush=True)
 
     # Pre-build target blocks
-    t_blks = {s: build_block(*std_xy(*raw_xy[s], mu, sd), p_diag, need_iv=True) for s in target_sess}
+    t_blks = {s: build_block(*std_xy(*raw_xy[s], mu, sd), p_diag, need_iv=True, res_source=res_source) for s in target_sess}
 
     scenarios = [
         ("N1: Clean Real Fleet (10 rich-yaw + 6 low-yaw real sessions -> 12 low-yaw targets)", clean_donors),
@@ -301,12 +316,20 @@ def run_benchmark(sess_segs, meta, H=1, use_dmot=True):
 
 
 def main():
+    ap = argparse.ArgumentParser(description="Exp 8: ETH NeuroBEM Real Quadrotor Benchmark")
+    ap.add_argument("--data-zip", type=Path, default=DEFAULT_ZIP_PATH, help="Path to NeuroBEM processed_data.zip")
+    ap.add_argument("--res-source", choices=["iv", "ridge", "both"], default="iv",
+                    help="Residual source for GMM-HAC: 'iv' (1st-stage 2SLS), 'ridge' (approx), or 'both'")
+    args = ap.parse_args()
+
     t0 = time.time()
-    print("Loading 95 real quadrotor flight sessions from NeuroBEM processed_data.zip...", flush=True)
-    sess_segs, meta = load_neurobem_sessions()
+    print(f"Loading 95 real quadrotor flight sessions from {args.data_zip}...", flush=True)
+    sess_segs, meta = load_neurobem_sessions(args.data_zip)
     print(f"Loaded {len(meta)} sessions in {time.time()-t0:.1f}s.", flush=True)
-    run_benchmark(sess_segs, meta, H=1, use_dmot=True)
-    run_benchmark(sess_segs, meta, H=5, use_dmot=True)
+    sources = ["iv", "ridge"] if args.res_source == "both" else [args.res_source]
+    for src in sources:
+        run_benchmark(sess_segs, meta, H=1, use_dmot=True, res_source=src)
+        run_benchmark(sess_segs, meta, H=5, use_dmot=True, res_source=src)
     print(f"\n[Exp 8 finished in {time.time()-t0:.1f}s]", flush=True)
 
 

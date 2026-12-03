@@ -346,7 +346,8 @@ def main():
         out_dir = ROOT / "anisotropic_fedsysid_pilot_v1"
         df.to_csv(out_dir / "exp2_uav_v7_results.csv", index=False)
     except PermissionError:
-        scratch_csv = Path(r"C:\Users\23119\.gemini\antigravity-cli\brain\401003b5-9a26-4e88-9bc2-c084d0d3bdfe\scratch\exp2_uav_v7_results.csv")
+        import tempfile
+        scratch_csv = Path(tempfile.gettempdir()) / "iv_afedsysid_scratch" / "exp2_uav_v7_results.csv"
         scratch_csv.parent.mkdir(parents=True, exist_ok=True)
         df.to_csv(scratch_csv, index=False)
 
