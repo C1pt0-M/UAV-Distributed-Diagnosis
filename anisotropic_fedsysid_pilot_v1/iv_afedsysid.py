@@ -133,18 +133,20 @@ def hac_moment_matrix_flights(Z_list, res_list, L_nw):
 
 def matrix_parallel_sum_psd(A, B, rtol=1e-10):
     """
-    v0.3 (Lemma L4 exact symmetric PSD implementation):
+    v0.3.1 (Lemma L4 spectral-truncated symmetric PSD numerical implementation):
       H(A, B) = A (A + B)^+ B
     Computed via eigendecomposition of S = A + B = Q diag(ev) Q^T:
-      On the active range (ev > rtol * max(ev)), let C = Q_+ diag(ev_+^{-1/2}) so C^T(A+B)C = I_r.
-      Then M = C^T A C satisfies 0 <= M <= I_r and C^T B C = I_r - M commutes strictly with M,
-      giving H(A, B) = K M (I_r - M) K^T with K = Q_+ diag(ev_+^{1/2}).
-    Guaranteed to machine precision:
-      1. H == H^T (symmetric)
-      2. H >= 0 (PSD, zero negative eigenvalues)
-      3. H(A, B) == H(B, A) (commutative, since lam*(1-lam) is invariant under lam -> 1-lam)
-      4. H <= A and H <= B in Loewner order
-      5. range(H) = range(A) intersect range(B) (strictly annihilates unexcited directions).
+      On the numerically active subspace (ev > rtol * max(ev)), let C = Q_+ diag(ev_+^{-1/2})
+      so C^T(A+B)C = I_r. Then M = C^T A C satisfies 0 <= M <= I_r (clamped to [0, 1] against
+      floating-point roundoff) and C^T B C = I_r - M commutes strictly with M, giving
+      H(A, B) = K M (I_r - M) K^T with K = Q_+ diag(ev_+^{1/2}).
+    Note: Because modes with ev <= rtol * max(ev) are truncated, for severely ill-conditioned
+    matrices (cond > 1/rtol) this is a spectral-truncated PSD numerical approximation rather
+    than exact infinite-precision range intersection. Within the retained subspace it preserves:
+      1. Symmetry: H == H^T
+      2. Positive semi-definiteness: H >= 0
+      3. Commutativity: H(A, B) == H(B, A)
+      4. Bilateral Loewner upper bounds: H <= A, H <= B.
     """
     A_s = 0.5 * (A + A.T)
     B_s = 0.5 * (B + B.T)
@@ -169,27 +171,70 @@ def matrix_parallel_sum_psd(A, B, rtol=1e-10):
     return 0.5 * (H + H.T)
 
 
+def newey_west_bandwidth(n_eff, min_bw=0):
+    """
+    Standard Newey-West (1994) Bartlett-kernel bandwidth growth rule:
+      L_nw(n) = max(min_bw, floor(4 * (n / 100)^{2/9}))
+    Satisfies L_nw -> inf and L_nw = O(n^{2/9}) = o(n^{1/3}) for HAC consistency under
+    both finite-order m-dependent and strong-mixing (e.g. AR(1)) moment processes.
+    """
+    nw = int(np.floor(4.0 * ((max(int(n_eff), 1) / 100.0) ** (2.0 / 9.0))))
+    return max(int(min_bw), nw)
+
+
 def build_iv_compressed_adaptive(
-    x_list, y_list, res_list, ridge, p_diag, min_lag=5, max_lag=11, whitening="gmm_hac"
+    x_list,
+    y_list,
+    res_list,
+    ridge,
+    p_diag,
+    min_lag=5,
+    max_lag=11,
+    whitening="gmm_hac",
+    fixed_lag=None,
+    hac_bw="newey_west",
+    gmm_reg="vanishing",
 ):
     """
-    v0.3: Per-axis Bartlett-ACF adaptive Lag-L IV compressed system.
-    whitening='gmm_hac' (v0.3 default, exact Theorem 3):
-      Uses the true d x d Newey-West HAC covariance Omega_q of the IV moment process q_t = z_t * eta_t:
-        S_gmm = n_iv * (Omega_q + ridge * s2_hac * diag(p_diag))
-        W_gmm = S_gmm^{-1/2}
-        X_tilde = W_gmm (Z^T X),   y_tilde = W_gmm (Z^T y)
-      Under H0 (zero mismatch, m0-dependent noise, L_iv > m0), ||y_tilde - X_tilde theta_j||^2
-      converges in distribution to sum_k c_k chi2_1 (0 <= c_k <= 1, exactly chi2_d as ridge -> 0)
-      WITHOUT assuming Omega_q = s2_hac * Gamma_ZZ!
-    whitening='scalar_hac' (v0.1/v0.2 legacy):
-      Uses scalar HAC variance s2_hac * (Z^T Z + n_iv * ridge * P).
+    v0.3.1: Decoupled IV-lag & Newey-West HAC GMM-whitened compressed target system.
+
+    Parameters:
+      fixed_lag : None (default: Bartlett-ACF adaptive L_iv in [min_lag, max_lag]) or int
+                  (fixed L_iv covering Theorem 3-A directly).
+      hac_bw    : 'newey_west' (v0.3.1 default: growing L_nw = max(L_iv, floor(4*(n_iv/100)^{2/9})),
+                  decoupled from L_iv so L_nw -> inf, L_nw = o(n_iv^{1/3}) for Bartlett HAC consistency!),
+                  'match' (legacy v0.3 fixed L_nw = L_iv), or explicit int.
+      gmm_reg   : 'vanishing' (v0.3.1 default: HAC-error-rate vanishing regularization
+                  lambda_n = ridge * sqrt(d * L_nw / n_iv) = O(n_iv^{-7/18}) -> 0, scaling
+                  with the exact matrix-HAC estimation uncertainty in finite samples while
+                  restoring exact I_d asymptotic covariance for iv_eb_nll_and_grad()),
+                  'fixed' (legacy v0.3 fixed lambda = ridge, yielding C_lambda <= I_d quasi-likelihood).
+      whitening : 'gmm_hac' (default: exact d x d IV moment-process Newey-West HAC Omega_q)
+                  or 'scalar_hac' (legacy v0.1/v0.2).
+      res_list  : per-flight residual arrays (T_f, n_out) used to form q_hat_t = z_t * eta_hat_t.
+                  Asymptotic consistency in Theorem 3 assumes independent flights and consistent
+                  residuals (e.g., first-stage IV or null residuals under H0).
+
     Returns (At_iv, bt_iv, st_iv, s2_hac_adapt, lags_used).
     """
-    lags_used = select_adaptive_iv_lag(res_list, min_lag=min_lag, max_lag=max_lag)
-    s2_hac = hac_variance_flights_per_axis(res_list, lags_used)
     n_out = y_list[0].shape[1]
-    d = x_list[0].shape[1]
+    if fixed_lag is not None:
+        lags_used = [int(fixed_lag)] * n_out
+    else:
+        lags_used = select_adaptive_iv_lag(res_list, min_lag=min_lag, max_lag=max_lag)
+
+    def _resolve_lnw(L_iv, n_iv):
+        if isinstance(hac_bw, (int, np.integer)):
+            return int(hac_bw)
+        if hac_bw == "match":
+            return int(L_iv)
+        if hac_bw == "newey_west":
+            return newey_west_bandwidth(n_iv, min_bw=L_iv)
+        raise ValueError(f"Unknown hac_bw: {hac_bw}")
+
+    n_tot_est = sum(max(0, len(x) - min(lags_used)) for x in x_list)
+    lnw_for_scalar = [_resolve_lnw(L, n_tot_est) for L in lags_used]
+    s2_hac = hac_variance_flights_per_axis(res_list, lnw_for_scalar)
 
     At_iv, bt_iv, st_iv = [], [], []
     if whitening == "scalar_hac":
@@ -220,7 +265,7 @@ def build_iv_compressed_adaptive(
             st_iv.append(float(yy_iv[a] / s2_hac[a]))
         return At_iv, bt_iv, st_iv, s2_hac, lags_used
 
-    # v0.3 exact GMM Moment-Process Matrix HAC whitening per output axis
+    # v0.3.1 GMM Moment-Process Matrix HAC whitening per output axis
     lag_cache = {}
     for a in range(n_out):
         L = lags_used[a]
@@ -238,10 +283,18 @@ def build_iv_compressed_adaptive(
             lag_cache[L] = (Z_fl, R_fl, n_iv, ZtX, ZtY)
         Z_fl, R_fl, n_iv, ZtX, ZtY = lag_cache[L]
         res_a_fl = [r[:, a] for r in R_fl]
-        Om_q = hac_moment_matrix_flights(Z_fl, res_a_fl, L_nw=L)
-        # Regularize consistently with Ridge scale (vanishes as ridge -> 0; guarantees S_gmm > 0)
-        reg_diag = (ridge * s2_hac[a]) * p_diag
-        # Tiny numerical floor on unpenalized intercept (p_diag == 0)
+        L_nw_a = _resolve_lnw(L, n_iv)
+        Om_q = hac_moment_matrix_flights(Z_fl, res_a_fl, L_nw=L_nw_a)
+
+        if gmm_reg == "vanishing":
+            d_dim = int(len(p_diag))
+            lam_n = float(ridge) * np.sqrt(float(d_dim * max(L_nw_a, 1)) / max(float(n_iv), 1.0))
+        elif gmm_reg == "fixed":
+            lam_n = float(ridge)
+        else:
+            raise ValueError(f"Unknown gmm_reg: {gmm_reg}")
+
+        reg_diag = (lam_n * s2_hac[a]) * p_diag
         reg_diag = np.where(p_diag == 0.0, 1e-10 * max(s2_hac[a], 1e-12), reg_diag)
         S_gmm = float(n_iv) * (Om_q + np.diag(reg_diag))
         S_gmm = 0.5 * (S_gmm + S_gmm.T)
@@ -446,20 +499,21 @@ def donor_precision_rhs(Aj, bj, delta_diag):
 
 def robust_consensus_gate(donor_items, At_obs, lam0_t, cap_mult=1.35, z_thresh=2.2, obs_gain=20.0):
     """
-    v0.2 Upgrade 2: Precision-Capped & Blind-Subspace Pigeonhole Harmonic-Wald Consensus Gate.
-    Closes Theorem 3's 0%-excitation blind spot against Byzantine / poisoned / precision-inflated donors
-    WITHOUT hurting legitimate heterogeneous clusters on excited axes or rank-deficient (no_yaw) donors.
+    v0.3.1: Precision-Capped & Blind-Subspace Pigeonhole Weighted Harmonic Consensus Gate.
+    Mitigates Theorem 3's 0%-excitation blind spot against Byzantine / poisoned / precision-inflated
+    donors on the jointly observable blind subspace, without distorting excited axes.
 
     Key mathematical properties:
       1. Median-trace precision cap (50% breakdown) defeats rogue sample-count inflation.
-      2. Blind-subspace projector W_b = (I + obs_gain * S At_obs S)^{-1} (built from target's
-         excitation precision At_obs) suppresses excited axes (e.g. roll/pitch) and isolates
-         ONLY the unexcited blind subspace (e.g. yaw at dose=0%), cleanly excluding rank-deficient
-         donors (no_yaw) from the active consensus set.
-      3. Matrix parallel-sum (harmonic) precision H_uv = Ab_u (Ab_u + Ab_v)^{-1} Ab_v computes
-         exact two-sample Wald distance only on jointly-excited blind directions.
-      4. Pigeonhole order statistic s_u = (K//2)-th smallest neighbor distance achieves the
-         optimal <50% Byzantine breakdown point WITHOUT dilution from colluding identical clones.
+      2. Blind-subspace weight W_b = (I + obs_gain * S At_obs S)^{-1} attenuates target-excited
+         axes while retaining full scale on target-unexcited blind directions.
+      3. Spectral-truncated PSD matrix parallel sum H(Ab_u, Ab_v) produces a non-negative
+         blind-subspace weighted harmonic consensus score d_uv (NOT a standard Wald statistic
+         on excited axes, because W_b intentionally downweights excited directions rather than
+         cancelling via W_b^{-1/2} on theta).
+      4. Pigeonhole order statistic s_u = (K//2)-th smallest neighbor distance achieves <50%
+         Byzantine breakdown on jointly observable blind directions whenever the active set
+         satisfies honest majority and donor blind-subspace info exceeds threshold (max_btr > 0.5).
     """
     M_cnt = len(donor_items)
     if M_cnt < 3:
@@ -518,13 +572,12 @@ def robust_consensus_gate(donor_items, At_obs, lam0_t, cap_mult=1.35, z_thresh=2
 
         if len(active) >= 3 and max_btr > 0.5:
             K = len(active)
-            Id = np.eye(d, dtype=np.float64)
             Dmat = np.zeros((K, K), dtype=np.float64)
             for ia in range(K):
                 ui = active[ia]
                 for ib in range(ia + 1, K):
                     vi = active[ib]
-                    # v0.3 exact symmetric PSD matrix parallel sum H(Ab_u, Ab_v) = Ab_u (Ab_u + Ab_v)^+ Ab_v
+                    # v0.3.1 spectral-truncated PSD matrix parallel sum H(Ab_u, Ab_v) = Ab_u (Ab_u + Ab_v)^+ Ab_v
                     H = matrix_parallel_sum_psd(Ab_list[ui], Ab_list[vi])
                     diff = th_w[ui] - th_w[vi]
                     val = float(np.sqrt(max(0.0, float(diff @ (H @ diff)))))
@@ -576,8 +629,8 @@ def anisotropic_federated_fusion(
         #   Stage 1: Cap raw donor precision against sample-count inflation, then apply IV-EB
         #            heterogeneity -> Omega_j = (I + Aj_cap Delta_j)^{-1} Aj_cap.
         #            (So at dose >= 5%, local IV-EB ALREADY eliminates poisoned donors BEFORE consensus!)
-        #   Stage 2: Run blind-subspace Pigeonhole Harmonic-Wald Consensus Gate on the SURVIVING
-        #            post-EB precisions Omega_j to close Theorem 3's 0%-excitation blind spot!
+        #   Stage 2: Run blind-subspace Pigeonhole Weighted Harmonic Consensus Gate on the SURVIVING
+        #            post-EB precisions Omega_j to protect Theorem 3's 0%-excitation blind subspace!
         M_cnt = len(donor_items)
         traces = np.array([max(0.0, float(np.trace(it["Aj"]))) for it in donor_items], dtype=np.float64)
         med_tr = float(np.median(traces)) if M_cnt >= 3 else 0.0
@@ -635,15 +688,13 @@ def anisotropic_federated_fusion(
     Sig_post = np.linalg.inv(P_safe)
     Sig_post = 0.5 * (Sig_post + Sig_post.T)
 
-    # Precision-Weighted Fleet Uncertainty (Weighted Law of Total Variance!):
-    #   For each donor j, its actual vector pull on w_hat is:
-    #     u_j = P_post^{-1} (tilde_rhs_j - tilde_Om_j w_hat) = K_j (th_j - w_hat)
-    #   Notice:
-    #     1) Unexcited donor (tilde_Om_j = 0 on yaw) -> u_j = 0 on yaw (zero pollution!)
-    #     2) Mismatched donor at high dose -> tilde_Om_j small AND P_post large -> u_j -> 0!
-    #     3) Unexcited target (dose=0%) -> u_j captures exact inter-donor spread among active donors!
-    #   Scale by Kish effective active-donor count M_eff so pool size of inactive no_yaw donors
-    #   never distorts uncertainty scale.
+    # Precision-Weighted Fleet Uncertainty (empirical uncertainty estimator, Module A2):
+    #   For each donor j, its actual parameter-space pull on w_hat is:
+    #     u_j = P_post^{-1} (tilde_rhs_j - tilde_Om_j w_hat)
+    #   In precision space, an unexcited donor (tilde_Om_j v = 0) exerts zero pull along v;
+    #   note that off-diagonal coupling in P_post^{-1} can propagate cross-axis variance.
+    #   Under lambda_min(A_t) -> inf with bounded donor pulls, Sig_post -> 0 and u_j -> 0.
+    #   Scaled by Kish effective active-donor count M_eff so inactive donors do not distort scale.
     tr_weights = np.array([max(0.0, float(np.trace(scale * Om))) for Om in Oms])
     sum_w = float(np.sum(tr_weights))
     sum_w2 = float(np.sum(tr_weights ** 2))
@@ -686,18 +737,16 @@ def causal_robust_ewma_score(
     adaptive_env=True, win_len=125, guard_len=25,
 ):
     """
-    v0.2 Upgrade 3: Wind-Resilient Multi-Axis Causal GLRT Detector.
+    v0.3.1 Module A3: Causal Adaptive Multi-Axis EWMA Detector (empirical optional gust safeguard).
+    Note: This is a strictly causal empirical anomaly-scoring algorithm (not a formally derived
+    GLRT with analytical FAR guarantees; thresholds are calibrated empirically on healthy data).
       1. Predictive variance floor: v_model[t, a] = s2_tr[a] + x(t)^T Sigma_wfleet[a] x(t).
-      2. Guarded causal rolling-median ambient variance (50% breakdown point, exact Gaussian
-         scale factor 1 / chi2_1.ppf(0.5) = 2.1981):
-           v_env[t, a] = 2.1981 * median(res[max(0, t - win_len - guard_len) : t - guard_len, a]^2)
-         With win_len=125 (2.5s) and guard_len=25 (0.5s), a sudden mid-flight fault cannot
-         contaminate the median baseline for nearly 2.0 full seconds after onset, while
-         persistent ambient wind gusts on roll/pitch are absorbed cleanly!
-      3. Effective variance: v_eff[t, a] = max(v_model[t, a], v_env[t, a]).
-      4. Per-axis causal EWMA -> for '3axis', take max_a ewma_a(t) (GLRT union-intersection
-         test: a wind-exposed axis never drowns out a clean fault-bearing axis, and single-axis
-         faults are never diluted by 1/3).
+      2. Strictly causal delayed 90th-percentile ambient scale (guard_len protects baseline from
+         immediate mid-flight fault contamination).
+      3. Relative disturbance saturation kappa = v_tail / s2_tr triggers graceful axis variance
+         adaptation and confidence attenuation under sustained extreme gusts (kappa > 6).
+      4. Per-axis causal EWMA -> for '3axis', take max_a ewma_a(t) so a single fault-bearing axis
+         is not diluted by 1/3.
     """
     import pandas as pd  # fast Cython causal rolling median
 
@@ -723,8 +772,8 @@ def causal_robust_ewma_score(
         kappa = v_tail / np.maximum(s2_tr[None, :], 1e-12)
         # Calm flight (kappa <= 6): v_eff = v_model identically, axis_conf = 1.0 (zero calm-flight distortion).
         # Sustained unmodeled turbulence (kappa >> 6, e.g. 6 m/s wind producing 100-400x quadratic drag):
-        # gracefully adapt variance floor AND attenuate saturated axis in multi-axis GLRT union
-        # (aerospace graceful degradation — preserves clean axes without 100% wind false alarms!).
+        # gracefully adapt variance floor AND attenuate saturated axis in multi-axis max fusion
+        # (empirical graceful degradation — preserves clean axes without 100% wind false alarms!).
         v_eff = np.where(kappa > 6.0, np.maximum(v_model, v_tail * 3.0), v_model)
         axis_conf = 1.0 / (1.0 + (np.maximum(0.0, kappa - 6.0) ** 2) / 16.0)
     else:

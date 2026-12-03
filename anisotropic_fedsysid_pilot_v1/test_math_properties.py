@@ -1,14 +1,20 @@
 """
-Mathematical Property & Monte Carlo Unit Tests for IV-A-FedSysID v0.3
-=====================================================================
-Directly verifies every P0/P1/P2 mathematical requirement raised in the formal review:
-  1. Lemma L3: Singularity-safe Woodbury precision identity (rank-deficient A & Delta)
-  2. Lemma L4: Exact symmetric PSD matrix parallel sum vs finite-eps asymmetry bug
-  3. Theorem 4: Exact 3D unobservable-direction counterexample + observable Byzantine rejection
-  4. Theorem 5: Exact singularity-safe precision & parameter perturbation identities (T5.1-T5.2)
-  5. Theorem 3: Monte Carlo chi^2_d calibration — OLD scalar HAC vs NEW exact GMM Matrix HAC
-                under autocorrelated regressors where Omega_q != s2_hac * Gamma_ZZ!
-  6. Analytical gradient verification of iv_eb_nll_and_grad.
+Mathematical Property & Monte Carlo Unit Tests for IV-A-FedSysID v0.3.1
+=======================================================================
+Directly verifies every P0/P1/P2 mathematical requirement raised in both review rounds:
+   1. Lemma L3: Singularity-safe Woodbury precision identity (rank-deficient A & Delta)
+   2. Lemma L4: Spectral-truncated PSD matrix parallel sum vs finite-eps asymmetry bug
+   3. Theorem 4: Exact 3D unobservable-direction counterexample + observable Byzantine rejection
+   4. Theorem 5: Exact singularity-safe precision & parameter perturbation identities (T5.1-T5.2)
+   5. Theorem 3: Monte Carlo chi^2_d calibration — OLD scalar HAC vs NEW GMM Matrix HAC
+                 under autocorrelated regressors where Omega_q != s2_hac * Gamma_ZZ
+   6. Analytical gradient verification of iv_eb_nll_and_grad
+   7. (R1) Lemma L4 ill-conditioned / near-rank-deficient / mixed-scale rtol sensitivity
+   8. (R3) Theorem 3 Fixed vs Newey-West growing HAC bandwidth under AR(1) colored noise
+   9. (R7) Fixed vs Vanishing GMM ridge compressed covariance C_lambda & EB NLL mismatch check
+  10. (R5) Residual source sensitivity (consistent IV/null vs EIV-biased OLS residuals)
+  11. (R9) Theorem 4 coordinate-matched phi_j (W_b cancellation!) vs blind-subspace weighted score
+  12. (R11) Theorem 4 skip-gate branch under low donor-pool blind info (target still unexcited).
 """
 import sys
 from pathlib import Path
@@ -261,6 +267,237 @@ def test_analytical_gradient():
     print(f"[PASS] Test 6 (Analytical EB Gradient vs Finite Diff): max_rel_err={rel_err:.2e}")
 
 
+def test_r1_ill_conditioned_parallel_sum():
+    """Test 7 (R1): High condition number, near-rank-deficient, and mixed-scale sensitivity of rtol."""
+    rng = np.random.default_rng(606)
+    Q, _ = np.linalg.qr(rng.normal(size=(8, 8)))
+    # Condition number 1e12 across scales (1e6 down to 1e-6), with modes near/below rtol=1e-10
+    ev_a = np.array([1e6, 1e4, 1e2, 1.0, 1e-2, 1e-5, 1e-6, 0.0])
+    ev_b = np.array([2e6, 5e3, 1e2, 2.0, 3e-2, 2e-5, 1e-6, 0.0])
+    A = (Q * ev_a) @ Q.T
+    B = (Q * ev_b) @ Q.T
+    # Exact analytical diagonal parallel sum: a*b/(a+b)
+    ev_exact = np.where((ev_a + ev_b) > 0, ev_a * ev_b / np.maximum(ev_a + ev_b, 1e-30), 0.0)
+    H_exact = (Q * ev_exact) @ Q.T
+
+    H_def = iv.matrix_parallel_sum_psd(A, B, rtol=1e-10)
+    H_tight = iv.matrix_parallel_sum_psd(A, B, rtol=1e-13)
+    # Check PSD, symmetry, and Loewner upper bounds hold unconditionally even under 1e12 cond!
+    for tag, H in [("rtol=1e-10", H_def), ("rtol=1e-13", H_tight)]:
+        assert np.max(np.abs(H - H.T)) < 1e-12
+        assert np.min(np.linalg.eigvalsh(H)) > -1e-9
+        assert np.min(np.linalg.eigvalsh(A - H)) > -1e-7
+        assert np.min(np.linalg.eigvalsh(B - H)) > -1e-7
+    # Mode 5 (1e-5 / 3e6 ~ 3e-12 < 1e-10) is truncated by default rtol=1e-10, retained by rtol=1e-13
+    # (Use 1e-8 threshold above float64 roundoff ~ eps * 3e6 ~ 7e-10, well below ev_exact[6]=5e-7.)
+    ev_def = np.sort(np.linalg.eigvalsh(H_def))[::-1]
+    ev_tight = np.sort(np.linalg.eigvalsh(H_tight))[::-1]
+    rank_def = int(np.sum(ev_def > 1e-8))
+    rank_tight = int(np.sum(ev_tight > 1e-8))
+    assert rank_def == 5 and rank_tight == 7, f"ranks: def={rank_def}, tight={rank_tight}, ev_def={ev_def}, ev_tight={ev_tight}"
+    print(f"[PASS] Test 7 (R1 Ill-Conditioned cond=1e12 Parallel Sum):")
+    print(f"       rtol=1e-10 retains {rank_def}/7 modes (spectral truncation confirmed); rtol=1e-13 retains {rank_tight}/7, PSD & Loewner preserved.")
+
+
+def test_r3_fixed_vs_growing_hac_ar1():
+    """Test 8 (R3): Fixed L_nw=2 vs Newey-West growing L_nw under persistent AR(1) moment process."""
+    rng = np.random.default_rng(707)
+    d = 5
+    theta_true = np.array([0.0, 0.5, -0.4, 0.3, -0.2])
+    p_diag = iv.make_penalty_diag(d, True)
+    crit95 = float(chi2.ppf(0.95, df=d))
+    rho_x = 0.85
+    rho_e = 0.85  # persistent AR(1) error -> q_t autocorrelation ~ 0.72^lag (infinite memory)
+    trials = 180
+
+    results = {}
+    for T in (1000, 4000):
+        st_fix, st_nw = [], []
+        for _ in range(trials):
+            X = np.zeros((T + 20, d))
+            X[:, 0] = 1.0
+            for t in range(1, len(X)):
+                X[t, 1:] = rho_x * X[t - 1, 1:] + np.sqrt(1 - rho_x ** 2) * rng.normal(size=d - 1)
+            eta = np.zeros(len(X))
+            for t in range(1, len(X)):
+                eta[t] = rho_e * eta[t - 1] + np.sqrt(1 - rho_e ** 2) * rng.normal()
+            Xc = X[:T]
+            etac = eta[:T]
+            yc = (Xc @ theta_true + etac)[:, None]
+            res = [etac[:, None]]
+
+            # Under-smoothed fixed bandwidth L_nw = 2 vs Newey-West growing bandwidth
+            Af, bf, sf, _, _ = iv.build_iv_compressed_adaptive(
+                [Xc], [yc], res, ridge=1e-6, p_diag=p_diag, fixed_lag=6, hac_bw=2, gmm_reg="vanishing"
+            )
+            An, bn, sn, _, _ = iv.build_iv_compressed_adaptive(
+                [Xc], [yc], res, ridge=1e-6, p_diag=p_diag, fixed_lag=6, hac_bw="newey_west", gmm_reg="vanishing"
+            )
+            st_fix.append(max(0.0, float(sf[0] - 2 * bf[0] @ theta_true + theta_true @ (Af[0] @ theta_true))))
+            st_nw.append(max(0.0, float(sn[0] - 2 * bn[0] @ theta_true + theta_true @ (An[0] @ theta_true))))
+        cov_f = float(np.mean(np.array(st_fix) <= crit95)) * 100.0
+        cov_n = float(np.mean(np.array(st_nw) <= crit95)) * 100.0
+        lnw_t = iv.newey_west_bandwidth(T - 6, min_bw=6)
+        results[T] = (float(np.mean(st_fix)), cov_f, float(np.mean(st_nw)), cov_n, lnw_t)
+
+    print(f"[INFO] Test 8 (R3 AR(1) rho_x={rho_x}, rho_e={rho_e} HAC Bandwidth, ideal mean={d:.1f}, 95% cov=95.0%):")
+    for T, (mf, cf, mn, cn, lnw_t) in results.items():
+        print(f"       T={T:4d}: Fixed L_nw=2 -> mean={mf:5.2f} ({cf:5.1f}%) | Growing NW L_nw={lnw_t:2d} -> mean={mn:5.2f} ({cn:5.1f}%)")
+    # Fixed L_nw=2 is inconsistent (stays severely under-covered ~33-39%), whereas growing NW
+    # outperforms it by >35 percentage points and strictly improves (mean drops, coverage rises) with T!
+    assert results[4000][3] > results[4000][1] + 35.0
+    assert results[4000][2] < results[1000][2] and results[4000][3] > results[1000][3]
+    print("[PASS] Test 8 PASSED!")
+
+
+def test_r7_fixed_vs_vanishing_gmm_ridge():
+    """Test 9 (R7): Show fixed GMM ridge stays shrunk (C_lambda << I_d) while vanishing ridge recovers I_d as T grows."""
+    rng = np.random.default_rng(808)
+    d = 6
+    p_diag = iv.make_penalty_diag(d, True)
+    theta_true = np.array([0.0, 0.3, -0.3, 0.2, 0.4, -0.2])
+
+    res_by_T = {}
+    for T in (1000, 10000):
+        q_fixed, q_van = [], []
+        for _ in range(100):
+            X = np.hstack([np.ones((T, 1)), 0.25 * rng.normal(size=(T, d - 1))])
+            eta = rng.normal(size=T)
+            y = (X @ theta_true + eta)[:, None]
+            res = [eta[:, None]]
+            Af, bf, sf, _, _ = iv.build_iv_compressed_adaptive(
+                [X], [y], res, ridge=0.15, p_diag=p_diag, fixed_lag=5, hac_bw="newey_west", gmm_reg="fixed"
+            )
+            Av, bv, sv, _, _ = iv.build_iv_compressed_adaptive(
+                [X], [y], res, ridge=0.15, p_diag=p_diag, fixed_lag=5, hac_bw="newey_west", gmm_reg="vanishing"
+            )
+            q_fixed.append(max(0.0, float(sf[0] - 2 * bf[0] @ theta_true + theta_true @ (Af[0] @ theta_true))))
+            q_van.append(max(0.0, float(sv[0] - 2 * bv[0] @ theta_true + theta_true @ (Av[0] @ theta_true))))
+        res_by_T[T] = (float(np.mean(q_fixed)), float(np.mean(q_van)))
+
+    print(f"[INFO] Test 9 (R7 Fixed vs Vanishing GMM Ridge=0.15, ideal E[Q]={d:.1f}):")
+    for T, (mf, mv) in res_by_T.items():
+        print(f"       T={T:5d}: Fixed ridge -> mean={mf:5.2f} (C_lambda << I_d) | Vanishing ridge*sqrt(d*L_nw/n) -> mean={mv:5.2f}")
+    # Fixed ridge stays permanently shrunk (< 3.2 even at T=10000); vanishing ridge approaches d=6.0 as T grows!
+    assert res_by_T[10000][0] < 3.2 and 4.8 <= res_by_T[10000][1] <= 7.2
+    assert res_by_T[10000][1] > res_by_T[1000][1]
+    print("[PASS] Test 9 PASSED!")
+
+
+def test_r5_residual_source_sensitivity():
+    """Test 10 (R5): Compare consistent null/IV residuals vs EIV-biased OLS residuals under closed-loop EIV."""
+    rng = np.random.default_rng(909)
+    d = 4
+    T = 3000
+    theta_true = np.array([0.0, 0.8, -0.6, 0.5])
+    p_diag = iv.make_penalty_diag(d, True)
+    crit95 = float(chi2.ppf(0.95, df=d))
+
+    # Closed-loop EIV: x_obs = x_true + eps_x, y_obs = x_true @ theta_true + w - eps_x[:,1] (correlated!)
+    st_null, st_iv, st_ols = [], [], []
+    for _ in range(150):
+        x_true = np.zeros((T + 10, d))
+        x_true[:, 0] = 1.0
+        for t in range(1, len(x_true)):
+            x_true[t, 1:] = 0.7 * x_true[t - 1, 1:] + 0.5 * rng.normal(size=d - 1)
+        eps_x = np.hstack([np.zeros((T + 10, 1)), rng.normal(scale=0.8, size=(T + 10, d - 1))])
+        X_obs = x_true[:T] + eps_x[:T]
+        w = rng.normal(scale=0.3, size=T)
+        # Measurement noise e(t) strongly correlated with eps_x(:, 1) -> severe OLS EIV bias!
+        e = 1.5 * eps_x[:T, 1] + rng.normal(scale=0.2, size=T)
+        y_obs = x_true[:T] @ theta_true + w - e
+        eta_true = y_obs - X_obs @ theta_true
+
+        # 1) OLS residual (inconsistent due to EIV!)
+        th_ols = np.linalg.lstsq(X_obs, y_obs, rcond=None)[0]
+        res_ols = (y_obs - X_obs @ th_ols)[:, None]
+        # 2) First-stage IV residual (consistent!)
+        Z, Xc, yc = X_obs[:-5], X_obs[5:], y_obs[5:]
+        th_iv = np.linalg.solve(Z.T @ Xc + 1e-4 * np.eye(d), Z.T @ yc)
+        res_iv = (y_obs - X_obs @ th_iv)[:, None]
+        # 3) Oracle/null residual under H0
+        res_null = eta_true[:, None]
+
+        for res_use, bucket in [(res_null, st_null), (res_iv, st_iv), (res_ols, st_ols)]:
+            A, b, s, _, _ = iv.build_iv_compressed_adaptive(
+                [X_obs], [y_obs[:, None]], [res_use], ridge=1e-6, p_diag=p_diag,
+                fixed_lag=5, hac_bw="newey_west", gmm_reg="vanishing"
+            )
+            bucket.append(max(0.0, float(s[0] - 2 * b[0] @ theta_true + theta_true @ (A[0] @ theta_true))))
+
+    cn = float(np.mean(np.array(st_null) <= crit95)) * 100.0
+    ci = float(np.mean(np.array(st_iv) <= crit95)) * 100.0
+    co = float(np.mean(np.array(st_ols) <= crit95)) * 100.0
+    assert 90.0 <= cn <= 98.5 and 88.0 <= ci <= 99.0
+    print(f"[PASS] Test 10 (R5 Residual Source Sensitivity under EIV, ideal mean={d:.1f}, 95% cov=95.0%):")
+    print(f"       Null res: mean={np.mean(st_null):5.2f} ({cn:5.1f}%) | 1st-stage IV res: mean={np.mean(st_iv):5.2f} ({ci:5.1f}%) | Biased OLS res: mean={np.mean(st_ols):5.2f} ({co:5.1f}%)")
+
+
+def test_r9_coordinate_cancellation_vs_blind_score():
+    """
+    Test 11 (R9): Demonstrates algebraically & numerically WHY T4 uses blind-weighted score
+    (tilde_theta = S^{-1} theta) instead of coordinate-matched phi = W_b^{-1/2} S^{-1} theta:
+    Under congruence invariance (Lemma L4.4), W_b^{-1/2} CANCELS W_b^{1/2} identically, completely
+    destroying blind-subspace isolation on target-excited axes!
+    """
+    # Dim 0 is strongly target-excited (e.g. roll); Dim 1 is target-unexcited blind axis (e.g. yaw).
+    At_obs = np.diag([500.0, 0.0])
+    Om1 = np.diag([50.0, 50.0])
+    Om2 = np.diag([60.0, 40.0])
+    A_bar = 0.5 * (Om1 + Om2) + np.diag([1e-6, 1e-6])
+    eb, Qb = np.linalg.eigh(A_bar)
+    S = (Qb / np.sqrt(eb)) @ Qb.T
+    S_inv = (Qb * np.sqrt(eb)) @ Qb.T
+    E = S @ At_obs @ S
+    ee, Qe = np.linalg.eigh(E)
+    W_b_half = (Qe / np.sqrt(1.0 + 20.0 * np.maximum(ee, 0.0))) @ Qe.T
+    W_b_inv_half = (Qe * np.sqrt(1.0 + 20.0 * np.maximum(ee, 0.0))) @ Qe.T
+
+    Ab1 = W_b_half @ (S @ Om1 @ S) @ W_b_half
+    Ab2 = W_b_half @ (S @ Om2 @ S) @ W_b_half
+    H_b = iv.matrix_parallel_sum_psd(Ab1, Ab2)
+    H_raw = iv.matrix_parallel_sum_psd(Om1, Om2)
+
+    # Legitimate heterogeneity ONLY on the excited axis (dim 0), zero mismatch on blind axis (dim 1)!
+    dth_excited = np.array([1.0, 0.0])
+    # 1) Coordinate-matched phi = W_b^{-1/2} S^{-1} theta -> W_b CANCELS OUT to raw Wald distance!
+    dphi = W_b_inv_half @ S_inv @ dth_excited
+    score_matched = float(dphi @ (H_b @ dphi))
+    score_raw = float(dth_excited @ (H_raw @ dth_excited))
+    assert abs(score_matched - score_raw) < 1e-10
+
+    # 2) Algorithm's blind-weighted score (tilde_theta = S^{-1} theta) strongly attenuates excited axis!
+    dth_w = S_inv @ dth_excited
+    score_blind = float(dth_w @ (H_b @ dth_w))
+    assert score_blind < 0.01 * score_raw
+
+    # 3) On pure blind-axis discrepancy (dim 1), BOTH agree exactly with raw harmonic precision!
+    dth_blind = np.array([0.0, 1.0])
+    sb_blind = float((S_inv @ dth_blind) @ (H_b @ (S_inv @ dth_blind)))
+    sr_blind = float(dth_blind @ (H_raw @ dth_blind))
+    assert abs(sb_blind - sr_blind) < 1e-10
+    print(f"[PASS] Test 11 (R9 Blind-Subspace Score vs Coordinate-Matched W_b Cancellation):")
+    print(f"       Excited-axis diff: raw={score_raw:.2f}, matched_phi={score_matched:.2f} (W_b cancelled!), blind_score={score_blind:.4f} (attenuated!)")
+    print(f"       Blind-axis diff  : raw={sr_blind:.2f}, blind_score={sb_blind:.2f} (exact match on blind subspace!)")
+
+
+def test_r11_skip_gate_low_donor_info():
+    """Test 12 (R11): Verify max_btr <= 0.5 skips gating when donor-pool blind info is low even if At=0."""
+    # Target has ZERO excitation (At = 0), yet donors also have very weak precision (trace << lam0)
+    # so S A_j S has tiny trace (max_btr <= 0.5) -> gate must skip (all 1.0) despite outlier theta!
+    At_zero = np.zeros((3, 3))
+    lam0 = np.full(3, 10.0)  # strong prior relative to tiny donor precisions
+    Aj_weak = np.diag([0.1, 0.1, 0.1])
+    items = [
+        dict(Aj=Aj_weak, bj=Aj_weak @ np.array([1.0, 1.0, 1.0]), delta_diag=np.zeros(3), th=np.array([1.0, 1.0, 1.0])),
+        dict(Aj=Aj_weak, bj=Aj_weak @ np.array([1.0, 1.0, 1.0]), delta_diag=np.zeros(3), th=np.array([1.0, 1.0, 1.0])),
+        dict(Aj=Aj_weak, bj=Aj_weak @ np.array([50.0, 50.0, 50.0]), delta_diag=np.zeros(3), th=np.array([50.0, 50.0, 50.0])),
+    ]
+    _, gates = iv.robust_consensus_gate(items, At_zero, lam0)
+    assert np.allclose(gates, [1.0, 1.0, 1.0])
+    print(f"[PASS] Test 12 (R11 Skip-Gate Branch under Low Donor Blind Info with At=0): gates={gates} (confirmed skip!)")
+
+
 if __name__ == "__main__":
     test_lemma_l3_woodbury()
     test_lemma_l4_parallel_sum()
@@ -268,4 +505,10 @@ if __name__ == "__main__":
     test_theorem5_perturbation_identities()
     test_theorem3_monte_carlo_chi2_coverage()
     test_analytical_gradient()
-    print("\nALL 6 MATHEMATICAL PROPERTY & MONTE CARLO TESTS PASSED!")
+    test_r1_ill_conditioned_parallel_sum()
+    test_r3_fixed_vs_growing_hac_ar1()
+    test_r7_fixed_vs_vanishing_gmm_ridge()
+    test_r5_residual_source_sensitivity()
+    test_r9_coordinate_cancellation_vs_blind_score()
+    test_r11_skip_gate_low_donor_info()
+    print("\nALL 12 MATHEMATICAL PROPERTY & MONTE CARLO TESTS PASSED!")
