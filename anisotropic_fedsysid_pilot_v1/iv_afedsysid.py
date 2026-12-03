@@ -99,46 +99,164 @@ def hac_variance_flights_per_axis(res_list, L_nw_list):
     return out
 
 
-def build_iv_compressed_adaptive(x_list, y_list, res_list, ridge, p_diag, min_lag=5, max_lag=11):
+def hac_moment_matrix_flights(Z_list, res_list, L_nw):
     """
-    v0.2: Per-axis Bartlett-ACF adaptive Lag-L IV compressed system with matched HAC variance.
+    v0.3 (Theorem 3 exact GMM Sandwich): Newey-West Bartlett-kernel long-run covariance matrix
+    of the d-dimensional IV moment process q_t = z_t * eta_t:
+      Omega_q = Gamma_q(0) + sum_{l=1}^{L_nw} (1 - l/(L_nw+1)) (Gamma_q(l) + Gamma_q(l)^T)
+    where Gamma_q(l) = (1 / n_tot) * sum_f sum_{t=l}^{T_f-1} q_{f,t} q_{f,t-l}^T.
+    Dividing ALL lags by n_tot (not n_tot - l) guarantees exact Newey-West (1987) positive
+    semi-definiteness for every finite sample size!
+    Z_list  : list of (T_f, d) instrument arrays
+    res_list: list of (T_f,) scalar residual arrays for a single output channel
+    """
+    d = Z_list[0].shape[1]
+    n_tot = sum(len(z) for z in Z_list)
+    if n_tot <= 0:
+        return np.zeros((d, d), dtype=np.float64)
+
+    Q_list = [z * r[:, None] for z, r in zip(Z_list, res_list)]
+    Om = np.zeros((d, d), dtype=np.float64)
+    for Q in Q_list:
+        Om += Q.T @ Q
+    for lag in range(1, int(L_nw) + 1):
+        w = 1.0 - lag / (float(L_nw) + 1.0)
+        Gl = np.zeros((d, d), dtype=np.float64)
+        for Q in Q_list:
+            if len(Q) > lag:
+                Gl += Q[lag:].T @ Q[:-lag]
+        Om += w * (Gl + Gl.T)
+    Om = Om / float(n_tot)
+    Om = 0.5 * (Om + Om.T)
+    return Om
+
+
+def matrix_parallel_sum_psd(A, B, rtol=1e-10):
+    """
+    v0.3 (Lemma L4 exact symmetric PSD implementation):
+      H(A, B) = A (A + B)^+ B
+    Computed via eigendecomposition of S = A + B = Q diag(ev) Q^T:
+      On the active range (ev > rtol * max(ev)), let C = Q_+ diag(ev_+^{-1/2}) so C^T(A+B)C = I_r.
+      Then M = C^T A C satisfies 0 <= M <= I_r and C^T B C = I_r - M commutes strictly with M,
+      giving H(A, B) = K M (I_r - M) K^T with K = Q_+ diag(ev_+^{1/2}).
+    Guaranteed to machine precision:
+      1. H == H^T (symmetric)
+      2. H >= 0 (PSD, zero negative eigenvalues)
+      3. H(A, B) == H(B, A) (commutative, since lam*(1-lam) is invariant under lam -> 1-lam)
+      4. H <= A and H <= B in Loewner order
+      5. range(H) = range(A) intersect range(B) (strictly annihilates unexcited directions).
+    """
+    A_s = 0.5 * (A + A.T)
+    B_s = 0.5 * (B + B.T)
+    S = 0.5 * ((A_s + B_s) + (A_s + B_s).T)
+    ev, Q = np.linalg.eigh(S)
+    max_ev = float(np.max(ev)) if len(ev) > 0 else 0.0
+    if max_ev <= 1e-18:
+        return np.zeros_like(A_s)
+    mask = ev > (rtol * max_ev)
+    if not np.any(mask):
+        return np.zeros_like(A_s)
+    ev_p = ev[mask]
+    Q_p = Q[:, mask]
+    C = Q_p / np.sqrt(ev_p)[None, :]
+    M = C.T @ A_s @ C
+    M = 0.5 * (M + M.T)
+    lam, U = np.linalg.eigh(M)
+    lam = np.clip(lam, 0.0, 1.0)
+    prod_ev = lam * (1.0 - lam)
+    K = (Q_p * np.sqrt(ev_p)[None, :]) @ U
+    H = (K * prod_ev[None, :]) @ K.T
+    return 0.5 * (H + H.T)
+
+
+def build_iv_compressed_adaptive(
+    x_list, y_list, res_list, ridge, p_diag, min_lag=5, max_lag=11, whitening="gmm_hac"
+):
+    """
+    v0.3: Per-axis Bartlett-ACF adaptive Lag-L IV compressed system.
+    whitening='gmm_hac' (v0.3 default, exact Theorem 3):
+      Uses the true d x d Newey-West HAC covariance Omega_q of the IV moment process q_t = z_t * eta_t:
+        S_gmm = n_iv * (Omega_q + ridge * s2_hac * diag(p_diag))
+        W_gmm = S_gmm^{-1/2}
+        X_tilde = W_gmm (Z^T X),   y_tilde = W_gmm (Z^T y)
+      Under H0 (zero mismatch, m0-dependent noise, L_iv > m0), ||y_tilde - X_tilde theta_j||^2
+      converges in distribution to sum_k c_k chi2_1 (0 <= c_k <= 1, exactly chi2_d as ridge -> 0)
+      WITHOUT assuming Omega_q = s2_hac * Gamma_ZZ!
+    whitening='scalar_hac' (v0.1/v0.2 legacy):
+      Uses scalar HAC variance s2_hac * (Z^T Z + n_iv * ridge * P).
     Returns (At_iv, bt_iv, st_iv, s2_hac_adapt, lags_used).
     """
     lags_used = select_adaptive_iv_lag(res_list, min_lag=min_lag, max_lag=max_lag)
     s2_hac = hac_variance_flights_per_axis(res_list, lags_used)
     n_out = y_list[0].shape[1]
+    d = x_list[0].shape[1]
 
-    # Cache unique lags so we don't recompute eigh when multiple axes share the same lag
-    cache = {}
     At_iv, bt_iv, st_iv = [], [], []
+    if whitening == "scalar_hac":
+        cache = {}
+        for a in range(n_out):
+            L = lags_used[a]
+            if L not in cache:
+                Zs, Xs, Ys = [], [], []
+                for x, y in zip(x_list, y_list):
+                    if len(x) > L:
+                        Zs.append(x[:-L]); Xs.append(x[L:]); Ys.append(y[L:])
+                Z, X, Y = np.vstack(Zs), np.vstack(Xs), np.vstack(Ys)
+                n_iv = len(Z)
+                ZtZ = Z.T @ Z + np.diag((n_iv * ridge) * p_diag)
+                ZtZ = 0.5 * (ZtZ + ZtZ.T)
+                vals, vecs = np.linalg.eigh(ZtZ)
+                vals = np.maximum(vals, 1e-12)
+                Wz = (vecs / np.sqrt(vals)) @ vecs.T
+                Xt_iv = Wz @ (Z.T @ X)
+                Yt_iv = Wz @ (Z.T @ Y)
+                Gt_iv = 0.5 * (Xt_iv.T @ Xt_iv + (Xt_iv.T @ Xt_iv).T)
+                ht_iv = Xt_iv.T @ Yt_iv
+                yy_iv = np.sum(Yt_iv ** 2, axis=0)
+                cache[L] = (Gt_iv, ht_iv, yy_iv)
+            Gt_iv, ht_iv, yy_iv = cache[L]
+            At_iv.append(Gt_iv / s2_hac[a])
+            bt_iv.append(ht_iv[:, a] / s2_hac[a])
+            st_iv.append(float(yy_iv[a] / s2_hac[a]))
+        return At_iv, bt_iv, st_iv, s2_hac, lags_used
+
+    # v0.3 exact GMM Moment-Process Matrix HAC whitening per output axis
+    lag_cache = {}
     for a in range(n_out):
         L = lags_used[a]
-        if L not in cache:
-            Zs, Xs, Ys = [], [], []
-            for x, y in zip(x_list, y_list):
+        if L not in lag_cache:
+            Z_fl, X_fl, Y_fl, R_fl = [], [], [], []
+            for x, y, r in zip(x_list, y_list, res_list):
                 if len(x) > L:
-                    Zs.append(x[:-L])
-                    Xs.append(x[L:])
-                    Ys.append(y[L:])
-            Z = np.vstack(Zs)
-            X = np.vstack(Xs)
-            Y = np.vstack(Ys)
-            n_iv = len(Z)
-            ZtZ = Z.T @ Z + np.diag((n_iv * ridge) * p_diag)
-            ZtZ = 0.5 * (ZtZ + ZtZ.T)
-            vals, vecs = np.linalg.eigh(ZtZ)
-            vals = np.maximum(vals, 1e-12)
-            Wz = (vecs / np.sqrt(vals)) @ vecs.T
-            Xt_iv = Wz @ (Z.T @ X)
-            Yt_iv = Wz @ (Z.T @ Y)
-            Gt_iv = 0.5 * (Xt_iv.T @ Xt_iv + (Xt_iv.T @ Xt_iv).T)
-            ht_iv = Xt_iv.T @ Yt_iv
-            yy_iv = np.sum(Yt_iv ** 2, axis=0)
-            cache[L] = (Gt_iv, ht_iv, yy_iv)
-        Gt_iv, ht_iv, yy_iv = cache[L]
-        At_iv.append(Gt_iv / s2_hac[a])
-        bt_iv.append(ht_iv[:, a] / s2_hac[a])
-        st_iv.append(float(yy_iv[a] / s2_hac[a]))
+                    Z_fl.append(x[:-L]); X_fl.append(x[L:]); Y_fl.append(y[L:]); R_fl.append(r[L:])
+            Z_all = np.vstack(Z_fl)
+            X_all = np.vstack(X_fl)
+            Y_all = np.vstack(Y_fl)
+            n_iv = len(Z_all)
+            ZtX = Z_all.T @ X_all
+            ZtY = Z_all.T @ Y_all
+            lag_cache[L] = (Z_fl, R_fl, n_iv, ZtX, ZtY)
+        Z_fl, R_fl, n_iv, ZtX, ZtY = lag_cache[L]
+        res_a_fl = [r[:, a] for r in R_fl]
+        Om_q = hac_moment_matrix_flights(Z_fl, res_a_fl, L_nw=L)
+        # Regularize consistently with Ridge scale (vanishes as ridge -> 0; guarantees S_gmm > 0)
+        reg_diag = (ridge * s2_hac[a]) * p_diag
+        # Tiny numerical floor on unpenalized intercept (p_diag == 0)
+        reg_diag = np.where(p_diag == 0.0, 1e-10 * max(s2_hac[a], 1e-12), reg_diag)
+        S_gmm = float(n_iv) * (Om_q + np.diag(reg_diag))
+        S_gmm = 0.5 * (S_gmm + S_gmm.T)
+        vals, vecs = np.linalg.eigh(S_gmm)
+        vals = np.maximum(vals, 1e-14 * max(float(np.max(vals)), 1.0))
+        W_gmm = (vecs / np.sqrt(vals)) @ vecs.T
+        Xt_iv = W_gmm @ ZtX
+        yt_iv = W_gmm @ ZtY[:, a]
+        At_a = Xt_iv.T @ Xt_iv
+        At_a = 0.5 * (At_a + At_a.T)
+        bt_a = Xt_iv.T @ yt_iv
+        st_a = float(yt_iv @ yt_iv)
+        At_iv.append(At_a)
+        bt_iv.append(bt_a)
+        st_iv.append(st_a)
     return At_iv, bt_iv, st_iv, s2_hac, lags_used
 
 
@@ -406,7 +524,8 @@ def robust_consensus_gate(donor_items, At_obs, lam0_t, cap_mult=1.35, z_thresh=2
                 ui = active[ia]
                 for ib in range(ia + 1, K):
                     vi = active[ib]
-                    H = Ab_list[ui] @ np.linalg.solve(Ab_list[ui] + Ab_list[vi] + 1e-6 * Id, Ab_list[vi])
+                    # v0.3 exact symmetric PSD matrix parallel sum H(Ab_u, Ab_v) = Ab_u (Ab_u + Ab_v)^+ Ab_v
+                    H = matrix_parallel_sum_psd(Ab_list[ui], Ab_list[vi])
                     diff = th_w[ui] - th_w[vi]
                     val = float(np.sqrt(max(0.0, float(diff @ (H @ diff)))))
                     Dmat[ia, ib] = val
