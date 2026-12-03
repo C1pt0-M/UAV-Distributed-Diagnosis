@@ -1,0 +1,19 @@
+# External large real-flight datasets (reproducible via datasets/download_real_datasets.py)
+datasets/alfa/
+datasets/neurobem/
+
+# Compiled binaries, archives, and caches
+__pycache__/
+*.py[cod]
+*.dll
+*.so
+*.exe
+*.zip
+*.part
+*.bag
+*.mat
+*.npy
+*.npz
+.pytest_cache/
+.DS_Store
+Thumbs.db
