@@ -131,18 +131,52 @@ def hac_moment_matrix_flights(Z_list, res_list, L_nw):
     return Om
 
 
+def diagnose_iv_identifiability(x_list, lag=5, rtol=1e-4):
+    """
+    v0.3.3 (F2): Diagnose empirical IV identification matrix Gamma_hat_ZX = (1 / n_iv) Z^T X.
+    Returns dict(n_iv, d, s_min, s_max, cond, num_rank, is_full_rank) so experiments cleanly
+    distinguish full-rank T3-A clients from weak-excitation finite-sample approximations.
+    """
+    Zs, Xs = [], []
+    for x in x_list:
+        if len(x) > lag:
+            Zs.append(x[:-lag])
+            Xs.append(x[lag:])
+    d = int(x_list[0].shape[1])
+    if not Zs:
+        return dict(n_iv=0, d=d, s_min=0.0, s_max=0.0, cond=np.inf, num_rank=0, is_full_rank=False)
+    Z = np.vstack(Zs)
+    X = np.vstack(Xs)
+    n_iv = int(len(Z))
+    Gzx = (Z.T @ X) / float(n_iv)
+    sv = np.linalg.svd(Gzx, compute_uv=False)
+    s_max = float(sv[0]) if len(sv) > 0 else 0.0
+    s_min = float(sv[-1]) if len(sv) > 0 else 0.0
+    cond = (s_max / s_min) if s_min > 1e-18 else np.inf
+    num_rank = int(np.sum(sv > rtol * max(s_max, 1e-18)))
+    return dict(
+        n_iv=n_iv, d=d, s_min=s_min, s_max=s_max, cond=cond,
+        num_rank=num_rank, is_full_rank=(num_rank == d and s_min > 1e-6),
+    )
+
+
 def compute_first_stage_iv_residuals(x_list, y_list, ridge, p_diag, lag=5):
     """
-    v0.3.2 (R16): Regularized first-stage 2SLS / IV residual estimator for GMM-HAC:
+    v0.3.3 (R16 / F1): Regularized first-stage 2SLS / IV residual estimator for GMM-HAC:
       Z = X(t - lag), X_c = X(t), Y_c = Y(t)
       P_Z_ridge = (Z^T Z + n_iv * lam_n * P)^{-1}
       theta_IV  = ((Z^T X_c)^T P_Z_ridge (Z^T X_c) + n_iv * lam_n * P)^{-1}
                   * (Z^T X_c)^T P_Z_ridge (Z^T Y_c)
     with vanishing lam_n = ridge / sqrt(n_iv).
-    Under full-rank Gamma_ZX, theta_IV is consistent for theta^o even under closed-loop EIV,
-    yielding consistent residuals res_f = y_f - x_f @ theta_IV for A3.2!
-    Under weak/zero excitation (rank-deficient Gamma_ZX), the vanishing ridge keeps the
-    inversion numerically well-conditioned (explicitly an approximate finite-sample fallback).
+
+    Consistency conditions (F1):
+      1. Instrument validity at `lag`: E[x(t - lag) * eta_t] = 0 (under m_e-dependent sensor noise
+         and L_x regressor lags, requires `lag >= L_x + m_e`, independently of GMM compression lag!);
+      2. Full-rank identification matrix Gamma_ZX = E[x(t - lag) x(t)^T] (rank == d);
+      3. Standard finite-moment & LLN/ergodicity conditions on (z_t, x_t, eta_t);
+      4. Vanishing regularization lam_n -> 0.
+    Under weak/zero excitation (rank(Gamma_ZX) < d) or insufficient `lag`, this returns a
+    numerically stable finite-sample approximation (NOT a theoretically consistent T3-A residual).
     """
     Zs, Xs, Ys = [], [], []
     for x, y in zip(x_list, y_list):
@@ -186,12 +220,12 @@ def matrix_parallel_sum_psd(A, B, rtol=1e-10):
       so C^T(A+B)C = I_r. Then M = C^T A C satisfies 0 <= M <= I_r (clamped to [0, 1] against
       floating-point roundoff) and C^T B C = I_r - M commutes strictly with M, giving
       H(A, B) = K M (I_r - M) K^T with K = Q_+ diag(ev_+^{1/2}).
-    Numerical boundary (R1 / R19):
+    Numerical boundary (R1 / R19 / F4):
       - Unconditionally guarantees symmetry (H == H^T), PSD (H >= 0), and commutativity H(A,B)==H(B,A).
-      - For severely ill-conditioned non-commuting matrices (cond > 1/rtol), spectral truncation can
-        violate the global full-space Loewner upper bound H <= A, B (verified in Test 7's 2x2
-        counterexample); exact Loewner bounds hold for the exact mathematical operator (and when no
-        positive mode is truncated). Theorem 4's order-statistic proof relies only on H >= 0.
+      - Exact bilateral Loewner bounds H <= A, B and non-orthogonal congruence invariance
+        H(T^T A T, T^T B T) = T^T H(A, B) T hold for the exact mathematical operator, but CAN be
+        broken by rtol spectral truncation on severely ill-conditioned non-commuting matrices
+        (verified in Test 7 & Test 15). Theorem 4's order-statistic proof relies only on H >= 0.
     """
     A_s = 0.5 * (A + A.T)
     B_s = 0.5 * (B + B.T)
@@ -348,8 +382,13 @@ def build_iv_compressed_adaptive(
         S_gmm = float(n_iv) * (Om_q + np.diag(reg_diag))
         S_gmm = 0.5 * (S_gmm + S_gmm.T)
         vals, vecs = np.linalg.eigh(S_gmm)
-        # Float64 relative safeguard (inactive asymptotically whenever cond(Omega_q) < 1e14)
-        vals = np.maximum(vals, 1e-14 * max(float(np.max(vals)), 1.0))
+        # F6 (Route B): Pure scale-relative float64 safeguard (zero absolute threshold bias for
+        # small-unit matrices; inactive asymptotically whenever cond(Omega_q) < 1e14).
+        max_val = float(np.max(vals)) if len(vals) > 0 else 0.0
+        if max_val <= 1e-30:
+            vals = np.full_like(vals, 1e-12)
+        else:
+            vals = np.maximum(vals, 1e-14 * max_val)
         W_gmm = (vecs / np.sqrt(vals)) @ vecs.T
         Xt_iv = W_gmm @ ZtX
         yt_iv = W_gmm @ ZtY[:, a]

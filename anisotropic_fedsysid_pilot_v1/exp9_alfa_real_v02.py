@@ -172,7 +172,7 @@ def apply_std(x, y, mu, sd, y_sd):
     return xs, ys
 
 
-def build_block(xy_list, p_diag, min_lag=5, max_lag=12, need_iv=True, res_source="iv"):
+def build_block(xy_list, p_diag, min_lag=5, max_lag=12, need_iv=True, res_source="iv", residual_iv_lag=None):
     x_list = [x for x, _ in xy_list]
     y_list = [y for _, y in xy_list]
     xf, yf = np.vstack(x_list), np.vstack(y_list)
@@ -181,10 +181,11 @@ def build_block(xy_list, p_diag, min_lag=5, max_lag=12, need_iv=True, res_source
     G, h = xf.T @ xf, xf.T @ yf
     W = iv.solve_ridge(G, h, n, RIDGE, p_diag)
     res_ridge = [y_list[i] - x_list[i] @ W for i in range(len(x_list))]
+    res_lag = int(min_lag if residual_iv_lag is None else residual_iv_lag)
+    iv_diag = iv.diagnose_iv_identifiability(x_list, lag=res_lag)
     if res_source == "iv":
-        # v0.3.2 (R16): Regularized 1st-stage 2SLS/IV residuals for GMM-HAC (consistent under full-rank
-        # Gamma_ZX; finite-sample regularized approximation on 15s cold-start target flights).
-        res_hac, _ = iv.compute_first_stage_iv_residuals(x_list, y_list, RIDGE, p_diag, lag=min_lag)
+        # v0.3.3 (R16/F1): Independent `residual_iv_lag` for 1st-stage 2SLS/IV residuals.
+        res_hac, _ = iv.compute_first_stage_iv_residuals(x_list, y_list, RIDGE, p_diag, lag=res_lag)
     elif res_source == "ridge":
         res_hac = res_ridge
     else:
@@ -199,7 +200,7 @@ def build_block(xy_list, p_diag, min_lag=5, max_lag=12, need_iv=True, res_source
         Sj = np.linalg.inv(Aj + np.diag(l0)); Sj = 0.5 * (Sj + Sj.T)
         Aj1.append(Aj); bj1.append(bj); Sig1.append(Sj); th1.append(Sj @ bj)
 
-    # v0.3.2 adaptive lag + decoupled Newey-West HAC
+    # v0.3.3 adaptive lag + decoupled Newey-West HAC
     lags = iv.select_adaptive_iv_lag(res_hac, min_lag=min_lag, max_lag=max_lag)
     s2_2 = iv.hac_variance_flights_per_axis(res_hac, [iv.newey_west_bandwidth(n, min_bw=L) for L in lags])
     Aj2, bj2, Sig2, th2 = [], [], [], []
@@ -216,7 +217,7 @@ def build_block(xy_list, p_diag, min_lag=5, max_lag=12, need_iv=True, res_source
         iv2 = (At2, bt2, st2)
     return dict(n=n, G=G, h=h, W=W, x_list=x_list, y_list=y_list,
                 s2_1=s2_1, Aj1=Aj1, bj1=bj1, Sig1=Sig1, th1=th1, iv1=iv1,
-                s2_2=s2_2, Aj2=Aj2, bj2=bj2, Sig2=Sig2, th2=th2, iv2=iv2, lags=lags)
+                s2_2=s2_2, Aj2=Aj2, bj2=bj2, Sig2=Sig2, th2=th2, iv2=iv2, lags=lags, iv_diag=iv_diag)
 
 
 def fit_all(bt, dblks, blocks_2grp, p_diag):
@@ -260,13 +261,14 @@ def fit_all(bt, dblks, blocks_2grp, p_diag):
     }
 
 
-def run_alfa_eval(flights, H=2, add_poison=False, res_source="iv"):
+def run_alfa_eval(flights, H=2, add_poison=False, res_source="iv", residual_iv_lag=5):
     d = 46
     p_diag = iv.make_penalty_diag(d, unpenalized_intercept=True)
     blocks_2grp = [list(range(1, 31)), list(range(31, 46))]
     days = sorted(set(f["day"] for f in flights))
 
     sys_rows = []
+    t_diags, d_diags = [], []
     # Collect matched pre-fault normal vs post-fault peak scores across ALL 36 real fault flights!
     det_records = {}  # method_tag -> list of dicts(cat, norm_pk, flt_pk, sc, onset_row, th_tr)
 
@@ -296,8 +298,10 @@ def run_alfa_eval(flights, H=2, add_poison=False, res_source="iv"):
             tgt_std = [apply_std(tgt_raw[0], tgt_raw[1], mu, sd, y_sd)]
             donor_stds = [[apply_std(x, y, mu, sd, y_sd)] for x, y in donor_raws]
 
-            bt = build_block(tgt_std, p_diag, min_lag=5, max_lag=12, need_iv=True, res_source=res_source)
-            dblks = [build_block(ds, p_diag, min_lag=5, max_lag=12, need_iv=False, res_source=res_source) for ds in donor_stds]
+            bt = build_block(tgt_std, p_diag, min_lag=5, max_lag=12, need_iv=True, res_source=res_source, residual_iv_lag=residual_iv_lag)
+            dblks = [build_block(ds, p_diag, min_lag=5, max_lag=12, need_iv=False, res_source=res_source, residual_iv_lag=residual_iv_lag) for ds in donor_stds]
+            t_diags.append(bt["iv_diag"])
+            d_diags.extend([b["iv_diag"] for b in dblks[:len(other_norms)]])
             if add_poison:
                 # Inflate the last 2 poisoned donors' precision 3x (Byzantine attack on ALFA!)
                 for b in dblks[-2:]:
@@ -363,9 +367,18 @@ def run_alfa_eval(flights, H=2, add_poison=False, res_source="iv"):
                     ))
 
     tag_s = "CONTAMINATED (+2 Byzantine/Faulty Donors)" if add_poison else "CLEAN Cross-Day Real Donors"
-    res_note = "1st-stage IV (approx on 15s cold-start)" if res_source == "iv" else "pooled Ridge (approx)"
+    t_full = sum(int(x["is_full_rank"]) for x in t_diags)
+    d_full = sum(int(x["is_full_rank"]) for x in d_diags)
+    regime_lbl = (
+        "T3-A conditional branch"
+        if (res_source == "iv" and t_full == len(t_diags))
+        else ("Finite-sample weak-excitation IV approx" if res_source == "iv" else "Finite-sample Ridge approx")
+    )
     print("\n" + "=" * 98)
-    print(f"EXP 9: CMU ALFA REAL OUTDOOR FIXED-WING | H={H} ({H*50} ms) | {tag_s} | res={res_note}")
+    print(f"EXP 9: CMU ALFA REAL OUTDOOR FIXED-WING | H={H} ({H*50} ms) | {tag_s} | res={res_source} (lag={residual_iv_lag})")
+    print(f"[F2 Gamma_ZX Diag] Targets(15s): full_rank={t_full}/{len(t_diags)}, med_smin={np.median([x['s_min'] for x in t_diags]):.2e}, "
+          f"med_cond={np.median([x['cond'] for x in t_diags]):.1e}, med_rank={np.median([x['num_rank'] for x in t_diags]):.0f}/{d} | "
+          f"Donors: full_rank={d_full}/{len(d_diags)} -> Regime: {regime_lbl}")
     print("=" * 98)
     sdf = pd.DataFrame(sys_rows)
     print("\n--- Part A: Held-Out Cross-Day Real 6-Channel Dynamics Prediction (Normalized RMSE) ---")
@@ -410,6 +423,8 @@ def main():
     ap.add_argument("--data-dir", type=Path, default=DEFAULT_ALFA_DIR, help="Path to ALFA processed/ directory")
     ap.add_argument("--res-source", choices=["iv", "ridge", "both"], default="iv",
                     help="Residual source for GMM-HAC: 'iv' (1st-stage 2SLS), 'ridge' (approx), or 'both'")
+    ap.add_argument("--res-iv-lag", type=int, default=5,
+                    help="Independent lag for 1st-stage IV residual estimator (must satisfy lag >= L_x + m_e for T3-A)")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -419,9 +434,9 @@ def main():
     print(f"Loaded {len(flights)} labeled ALFA real outdoor flights across {len(set(f['day'] for f in flights))} flight days in {time.time()-t0:.1f}s.", flush=True)
     sources = ["iv", "ridge"] if args.res_source == "both" else [args.res_source]
     for src in sources:
-        run_alfa_eval(flights, H=4, add_poison=False, res_source=src)
-        run_alfa_eval(flights, H=4, add_poison=True, res_source=src)
-        run_alfa_eval(flights, H=10, add_poison=False, res_source=src)
+        run_alfa_eval(flights, H=4, add_poison=False, res_source=src, residual_iv_lag=args.res_iv_lag)
+        run_alfa_eval(flights, H=4, add_poison=True, res_source=src, residual_iv_lag=args.res_iv_lag)
+        run_alfa_eval(flights, H=10, add_poison=False, res_source=src, residual_iv_lag=args.res_iv_lag)
     print(f"\n[Exp 9 finished in {time.time()-t0:.1f}s]", flush=True)
 
 

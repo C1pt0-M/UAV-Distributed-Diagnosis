@@ -1,8 +1,8 @@
 """
-Mathematical Property & Monte Carlo Unit Tests for IV-A-FedSysID v0.3.2
+Mathematical Property & Monte Carlo Unit Tests for IV-A-FedSysID v0.3.3
 =======================================================================
 100% portable (zero hardcoded OS paths; runs natively in Linux GitHub Actions CI).
-Directly verifies every P0/P1/P2 requirement across all three review rounds (R1-R26):
+Directly verifies every P0/P1/P2 requirement across all review rounds (R1-R27, F1-F8):
    1. Lemma L3: Singularity-safe Woodbury precision identity (rank-deficient A & Delta)
    2. Lemma L4: Spectral-truncated PSD matrix parallel sum vs finite-eps asymmetry bug
    3. Theorem 4: 3D unobservable counterexample + non-zero honest diameter & non-diagonal observable rejection (R20)
@@ -10,13 +10,15 @@ Directly verifies every P0/P1/P2 requirement across all three review rounds (R1-
    5. Theorem 3: Monte Carlo chi^2_6 calibration — OLD scalar HAC vs NEW GMM Matrix HAC
    6. Analytical gradient verification of iv_eb_nll_and_grad
    7. (R1/R19) Lemma L4 high-cond commuting truncation + 2x2 NON-COMMUTING Loewner violation counterexample
-   8. (R3/R23) Theorem 3 Fixed vs Newey-West growing HAC bandwidth across moderate & strong AR(1) and large T
-   9. (R7/R18) Fixed vs Vanishing GMM ridge + vanishing intercept floor verifying ||C_n - I_d||_op -> 0
+   8. (R3/R23/F7) Theorem 3 Fixed vs Newey-West growing HAC bandwidth across moderate & strong AR(1) and large T
+   9. (R7/R18/F6) Fixed vs Vanishing GMM ridge + intercept floor + pure scale-relative eigenvalue invariance
   10. (R5/R17/R26) Residual source sensitivity (Null vs 1st-stage IV vs EIV-biased OLS) + HAC matrix error decay
   11. (R9) Theorem 4 coordinate-matched phi_j (W_b cancellation) vs blind-subspace weighted score
   12. (R11) Theorem 4 skip-gate branch under low donor-pool blind info (target At=0)
-  13. (R22) Multi-flight HAC length regime test (1 long vs 8 medium vs 400 tiny short flights at equal n_iv)
-  14. (R16) compute_first_stage_iv_residuals consistency on full-rank EIV + stability on rank-deficient design.
+  13. (R22/F8) Multi-flight HAC length regime test (1 long vs 8 medium vs 320 tiny short flights at equal n_iv)
+  14. (R16/F1) 1st-stage IV residuals: valid vs invalid residual_iv_lag under MA(2) noise + rank-deficient stability
+  15. (F4) Lemma L4 non-orthogonal congruence transformation sensitivity under rtol spectral truncation
+  16. (F5) Theorem 4 active-set honest-majority necessity (raw pool 60% honest -> filtered active set 67% Byzantine).
 """
 import sys
 from pathlib import Path
@@ -394,10 +396,27 @@ def test_r7_r18_fixed_vs_vanishing_gmm_and_intercept():
     assert c_errs_van[10000][0] < c_errs_van[1000][0]
     assert c_errs_van[10000][1] < 1e-4 and c_errs_van[10000][2] < c_errs_van[1000][2] < 1e-7
     assert c_errs_fix[10000][0] > 0.5
-    print(f"[PASS] Test 9 (R7/R18 Fixed vs Vanishing GMM Ridge + Intercept Floor):")
+
+    # F6: Scale-invariance check under tiny output units (scale=1e-5 -> Omega_q ~ 1e-10 << 1, S_gmm << 1)!
+    # Under pure scale-relative floor 1e-14 * max_val (Route B), scaling (y, eta, theta) by 1e-5 leaves Q invariant!
+    X_sc = np.hstack([np.ones((2000, 1)), rng.normal(size=(2000, d - 1))])
+    eta_u = rng.normal(size=2000)
+    y_u = (X_sc @ theta_true + eta_u)[:, None]
+    sc = 1e-5
+    A_t1, b_t1, s_t1, _, _ = iv.build_iv_compressed_adaptive(
+        [X_sc], [y_u * sc], [eta_u[:, None] * sc], ridge=1e-6, p_diag=p_diag, fixed_lag=5, hac_bw="newey_west", gmm_reg="vanishing"
+    )
+    A_t2, b_t2, s_t2, _, _ = iv.build_iv_compressed_adaptive(
+        [X_sc], [y_u], [eta_u[:, None]], ridge=1e-6, p_diag=p_diag, fixed_lag=5, hac_bw="newey_west", gmm_reg="vanishing"
+    )
+    th_sc = theta_true * sc
+    q1 = max(0.0, float(s_t1[0] - 2 * b_t1[0] @ th_sc + th_sc @ (A_t1[0] @ th_sc)))
+    q2 = max(0.0, float(s_t2[0] - 2 * b_t2[0] @ theta_true + theta_true @ (A_t2[0] @ theta_true)))
+    scale_rel_err = abs(q1 - q2) / max(abs(q2), 1e-12)
+    assert scale_rel_err < 1e-8, f"F6 scale invariance failed: q_tiny={q1}, q_unit={q2}"
+    print(f"[PASS] Test 9 (R7/R18/F6 Fixed vs Vanishing GMM + Intercept Floor + Scale Invariance):")
     print(f"       Fixed: mean(10k)={mf_10k:.2f}, ||C_n-I||={c_errs_fix[10000][0]:.3f} | "
-          f"Vanishing: mean(1k->10k)={mv_1k:.2f}->{mv_10k:.2f}, ||C_n-I||={c_errs_van[1000][0]:.3f}->{c_errs_van[10000][0]:.3f}, "
-          f"eps0={c_errs_van[1000][2]:.1e}->{c_errs_van[10000][2]:.1e}")
+          f"Vanishing: mean(1k->10k)={mv_1k:.2f}->{mv_10k:.2f}, eps0={c_errs_van[1000][2]:.1e}->{c_errs_van[10000][2]:.1e}, tiny_scale_err={scale_rel_err:.1e}")
 
 
 def test_r5_r17_r26_residual_sensitivity_and_hac_decay():
@@ -557,31 +576,105 @@ def test_r22_multiflight_segment_length_hac():
         print(f"       {k:<15s}: mean={m:5.2f} ({c:5.1f}%)")
 
 
-def test_r16_first_stage_iv_residuals():
-    """Test 14 (R16): Verify compute_first_stage_iv_residuals is consistent under EIV & stable when rank-deficient."""
+def test_r16_f1_first_stage_iv_residuals():
+    """
+    Test 14 (R16 & F1):
+      Part A: Under m_e=2 MA(2) sensor noise (L_x=1 -> requires residual_iv_lag >= 3 for validity),
+              lag=1 (INVALID) is severely biased just like OLS, whereas lag=4 (VALID >= 3) is consistent!
+      Part B: Rank-deficient zero-excitation column stays finite & stable, and diagnose_iv_identifiability flags it.
+    """
     rng = np.random.default_rng(1414)
-    d, T = 5, 8000
+    d, T = 5, 10000
     theta_true = np.array([0.0, 0.7, -0.5, 0.4, -0.3])
     p_diag = iv.make_penalty_diag(d, True)
 
-    x_true = np.zeros((T + 10, d)); x_true[:, 0] = 1.0
+    x_true = np.zeros((T + 15, d)); x_true[:, 0] = 1.0
     for t in range(1, len(x_true)):
         x_true[t, 1:] = 0.85 * x_true[t - 1, 1:] + 0.5 * rng.normal(size=d - 1)
-    eps_x = np.hstack([np.zeros((T + 10, 1)), rng.normal(scale=0.6, size=(T + 10, d - 1))])
+    # m_e = 2 MA(2) measurement noise -> lag 1 & 2 violate E[z_t eta_t] = 0; lag >= 3 is strictly valid!
+    u_raw = rng.normal(scale=0.5, size=(T + 15, d - 1))
+    ma2 = u_raw[2:] + 0.8 * u_raw[1:-1] + 0.6 * u_raw[:-2]
+    eps_x = np.hstack([np.zeros((len(ma2), 1)), ma2])
     X_obs = x_true[:T] + eps_x[:T]
     y_obs = (x_true[:T] @ theta_true + rng.normal(scale=0.2, size=T) - 1.2 * eps_x[:T, 1])[:, None]
 
     W_ols = iv.solve_ridge(X_obs.T @ X_obs, X_obs.T @ y_obs, T, 1e-3, p_diag)
-    _, W_iv = iv.compute_first_stage_iv_residuals([X_obs], [y_obs], 1e-3, p_diag, lag=5)
+    _, W_iv_bad = iv.compute_first_stage_iv_residuals([X_obs], [y_obs], 1e-3, p_diag, lag=1)   # INVALID (1 < 3)!
+    _, W_iv_ok = iv.compute_first_stage_iv_residuals([X_obs], [y_obs], 1e-3, p_diag, lag=4)    # VALID (4 >= 3)!
     err_ols = float(np.linalg.norm(W_ols[:, 0] - theta_true))
-    err_iv = float(np.linalg.norm(W_iv[:, 0] - theta_true))
-    assert err_iv < 0.15 and err_ols > 3.0 * err_iv, f"err_ols={err_ols:.3f}, err_iv={err_iv:.3f}"
+    err_bad = float(np.linalg.norm(W_iv_bad[:, 0] - theta_true))
+    err_ok = float(np.linalg.norm(W_iv_ok[:, 0] - theta_true))
+    assert err_ok < 0.12 and err_bad > 3.0 * err_ok and err_ols > 3.0 * err_ok
 
-    # Also test exact zero-excitation rank-deficient column (col 4 = 0) -> must stay finite & stable!
+    diag_ok = iv.diagnose_iv_identifiability([X_obs], lag=4)
     X_rd = X_obs.copy(); X_rd[:, 4] = 0.0
-    res_rd, W_rd = iv.compute_first_stage_iv_residuals([X_rd], [y_obs], 1e-3, p_diag, lag=5)
+    diag_rd = iv.diagnose_iv_identifiability([X_rd], lag=4)
+    res_rd, W_rd = iv.compute_first_stage_iv_residuals([X_rd], [y_obs], 1e-3, p_diag, lag=4)
+    assert diag_ok["is_full_rank"] and (not diag_rd["is_full_rank"]) and diag_rd["num_rank"] == d - 1
     assert np.all(np.isfinite(W_rd)) and np.all(np.isfinite(res_rd[0]))
-    print(f"[PASS] Test 14 (R16 1st-Stage IV Residual Estimator): ||W_ols-th||={err_ols:.3f} vs ||W_iv-th||={err_iv:.3f}; rank-deficient stable!")
+    print(f"[PASS] Test 14 (R16/F1 MA(2) IV Residual Lag Validity & Identifiability Diag):")
+    print(f"       ||W-th||: OLS={err_ols:.3f}, INVALID lag=1={err_bad:.3f}, VALID lag=4={err_ok:.3f} | rank full={diag_ok['num_rank']}/{d}, rd={diag_rd['num_rank']}/{d}")
+
+
+def test_f4_nonorthogonal_congruence_truncation():
+    """
+    Test 15 (F4): Non-orthogonal congruence transformation sensitivity of spectral-truncated L4.
+    Exact operator satisfies H(T^T A T, T^T B T) = T^T H(A, B) T identically.
+    Under spectral truncation (rtol=1e-10), a high-condition non-orthogonal T shifts eigenvalue ratios
+    across the rtol cutoff, breaking exact congruence invariance until rtol is tightened below the shifted mode!
+    """
+    # Non-commuting near-rank-deficient 2x2 matrices with small positive 2nd mode (2e-8)
+    A = np.array([[1.0, 1e-4], [1e-4, 2e-8]], dtype=np.float64)
+    B = np.array([[1.0, -1e-4], [-1e-4, 2e-8]], dtype=np.float64)
+    # Non-orthogonal ill-conditioned congruence T (cond ~ 100) pushes 2nd mode from 4e-8 down to ~4e-12 < rtol=1e-10!
+    T = np.array([[1.0, 0.1], [0.0, 1e-2]], dtype=np.float64)
+
+    H_orig = iv.matrix_parallel_sum_psd(A, B, rtol=1e-10)
+    lhs_trunc = iv.matrix_parallel_sum_psd(T.T @ A @ T, T.T @ B @ T, rtol=1e-10)
+    rhs_trunc = T.T @ H_orig @ T
+    rel_err_trunc = float(np.linalg.norm(lhs_trunc - rhs_trunc, 2) / max(float(np.linalg.norm(rhs_trunc, 2)), 1e-18))
+
+    # Tightening rtol=1e-14 keeps the shifted mode active -> congruence invariance restored!
+    H_orig_ex = iv.matrix_parallel_sum_psd(A, B, rtol=1e-14)
+    lhs_ex = iv.matrix_parallel_sum_psd(T.T @ A @ T, T.T @ B @ T, rtol=1e-14)
+    rhs_ex = T.T @ H_orig_ex @ T
+    rel_err_ex = float(np.linalg.norm(lhs_ex - rhs_ex, 2) / max(float(np.linalg.norm(rhs_ex, 2)), 1e-18))
+
+    assert rel_err_trunc > 0.1 and rel_err_ex < 1e-4, f"trunc={rel_err_trunc}, ex={rel_err_ex}"
+    print(f"[PASS] Test 15 (F4 Non-Orthogonal Congruence under Spectral Truncation, cond(T)~100):")
+    print(f"       rtol=1e-10 congruence rel_err={rel_err_trunc:.3f} (truncation shifts active subspace!) | rtol=1e-14 rel_err={rel_err_ex:.2e} (restored!)")
+
+
+def test_f5_active_set_honest_majority_necessity():
+    """
+    Test 16 (F5): Counterexample proving Assumption 4.1 (honest majority in FILTERED active set K)
+    is NOT automatically guaranteed by raw-pool honest majority:
+      - Raw pool has 5 donors: 3 honest (60% honest majority!) + 2 colluding Byzantine (40%).
+      - However, 2 of the 3 honest donors are unexcited on the blind axis (no_yaw -> trace = 0 on blind axis)
+        and get filtered out of K, leaving K = {1 honest, 2 Byzantine} (67% Byzantine in active set!).
+      - Result: the lone honest active donor gets crushed (gate << 1) while the 2 Byzantine clones stay at 1.0!
+    Directly demonstrates why Theorem 4 keeps active-set honest majority as an EXPLICIT assumption.
+    """
+    At_obs = np.diag([1000.0, 1000.0, 0.0])  # dim 2 is unexcited blind axis (yaw)
+    lam0 = np.full(3, 1e-6)
+    A_noyaw = np.diag([100.0, 100.0, 0.0])   # honest donor with zero yaw excitation
+    A_rich = np.diag([100.0, 100.0, 100.0])  # rich donor exciting yaw
+    th_hon = np.array([1.0, 1.0, 1.0])
+    th_byz = np.array([1.0, 1.0, 20.0])      # 2 colluding Byzantine clones on blind axis
+
+    # Raw pool: 3 honest (indices 0,1,2 -> 60% honest!) vs 2 Byzantine (indices 3,4 -> 40%)
+    items = [
+        dict(Aj=A_noyaw, bj=A_noyaw @ th_hon, delta_diag=np.zeros(3), th=th_hon),  # filtered out
+        dict(Aj=A_noyaw, bj=A_noyaw @ th_hon, delta_diag=np.zeros(3), th=th_hon),  # filtered out
+        dict(Aj=A_rich,  bj=A_rich  @ th_hon, delta_diag=np.zeros(3), th=th_hon),  # lone active honest!
+        dict(Aj=A_rich,  bj=A_rich  @ th_byz, delta_diag=np.zeros(3), th=th_byz),  # active Byz clone 1
+        dict(Aj=A_rich,  bj=A_rich  @ th_byz, delta_diag=np.zeros(3), th=th_byz),  # active Byz clone 2
+    ]
+    _, gates = iv.robust_consensus_gate(items, At_obs, lam0)
+    # Filtered active set has 1 honest vs 2 Byzantine -> lone active honest donor (idx 2) gets gated!
+    assert gates[2] < 1e-3 and gates[3] == 1.0 and gates[4] == 1.0
+    print(f"[PASS] Test 16 (F5 Active-Set Honest-Majority Necessity Counterexample):")
+    print(f"       Raw pool 3/5 honest (60%), active set K has 1/3 honest -> gates={np.round(gates, 5)} (confirms Assumption 4.1 is necessary!)")
 
 
 if __name__ == "__main__":
@@ -598,5 +691,7 @@ if __name__ == "__main__":
     test_r9_coordinate_cancellation_vs_blind_score()
     test_r11_skip_gate_low_donor_info()
     test_r22_multiflight_segment_length_hac()
-    test_r16_first_stage_iv_residuals()
-    print("\nALL 14 MATHEMATICAL PROPERTY & MONTE CARLO TESTS PASSED!")
+    test_r16_f1_first_stage_iv_residuals()
+    test_f4_nonorthogonal_congruence_truncation()
+    test_f5_active_set_honest_majority_necessity()
+    print("\nALL 16 MATHEMATICAL PROPERTY & MONTE CARLO TESTS PASSED!")

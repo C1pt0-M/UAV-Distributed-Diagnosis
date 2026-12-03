@@ -23,6 +23,6 @@ jobs:
           python -m pip install --upgrade pip
           pip install numpy scipy
 
-      - name: Run 14 mathematical property & Monte Carlo tests
+      - name: Run 16 mathematical property & Monte Carlo tests
         run: |
           python anisotropic_fedsysid_pilot_v1/test_math_properties.py
