@@ -1,0 +1,86 @@
+{
+  "hardware": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "processor": "Intel64 Family 6 Model 170 Stepping 4, GenuineIntel",
+    "python": "3.12.4",
+    "numpy": "2.5.1",
+    "scipy": "1.17.0",
+    "threads": "1 (threadpool_limits=1)"
+  },
+  "payloads": {
+    "RflySim (d=36, 3-axis)": {
+      "d": 36,
+      "n_out": 3,
+      "stat_floats": 777,
+      "stat_bytes": 6224,
+      "stat_kb": 6.08,
+      "raw_bytes": 98784,
+      "raw_kb": 96.47,
+      "compression_ratio": 15.9
+    },
+    "NeuroBEM (d=43, 3-axis)": {
+      "d": 43,
+      "n_out": 3,
+      "stat_floats": 1078,
+      "stat_bytes": 8632,
+      "stat_kb": 8.43,
+      "raw_bytes": 300000,
+      "raw_kb": 292.97,
+      "compression_ratio": 34.8
+    },
+    "ALFA (d=46, 6-channel)": {
+      "d": 46,
+      "n_out": 6,
+      "stat_floats": 1363,
+      "stat_bytes": 10912,
+      "stat_kb": 10.66,
+      "raw_bytes": 144000,
+      "raw_kb": 140.62,
+      "compression_ratio": 13.2
+    }
+  },
+  "client_compress_ms": {
+    "med": 19.23,
+    "p95": 27.81
+  },
+  "server_scaling": {
+    "4": {
+      "K": 4,
+      "eb_med_ms": 141.6,
+      "consensus_fuse_med_ms": 12.76,
+      "total_med_ms": 154.43,
+      "total_p95_ms": 177.19
+    },
+    "8": {
+      "K": 8,
+      "eb_med_ms": 161.13,
+      "consensus_fuse_med_ms": 16.65,
+      "total_med_ms": 177.55,
+      "total_p95_ms": 244.96
+    },
+    "16": {
+      "K": 16,
+      "eb_med_ms": 349.04,
+      "consensus_fuse_med_ms": 41.46,
+      "total_med_ms": 399.42,
+      "total_p95_ms": 570.29
+    },
+    "32": {
+      "K": 32,
+      "eb_med_ms": 884.72,
+      "consensus_fuse_med_ms": 203.79,
+      "total_med_ms": 1089.17,
+      "total_p95_ms": 1189.47
+    }
+  },
+  "onboard_step_us": {
+    "med": 27.8,
+    "p95": 64.44,
+    "budget_50hz_us": 20000.0,
+    "budget_20hz_us": 50000.0
+  },
+  "flight_441_ms": {
+    "std_ewma_med": 0.469,
+    "a3_adapt_med": 4.585
+  }
+}

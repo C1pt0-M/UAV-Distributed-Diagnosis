@@ -19,9 +19,10 @@
    - **第三层（算法构造与独立实证校准模块）**：Bartlett-ACF 自适应滞后启发式（A1）、`W-FleetUnc` 经验不确定度估计器（A2）、因果自适应多轴 EWMA 检测器（A3，不宣称 GLRT 或解析虚警控制）
 2. **[论文写作总纲与投稿选刊方案.md](论文写作总纲与投稿选刊方案.md)**（⭐ `v2.0` 二区投稿定稿总纲：3 项核心贡献、5 图 4 表、*CEP*/*ISA* 主投策略与 2026.12–2027.07 五阶段执行计划）
 3. **[Phase1_版本冻结与数据防泄漏审计报告.md](Phase1_版本冻结与数据防泄漏审计报告.md)**（⭐ Phase 1 全量代码/数据防泄漏审计、46/47 ALFA 与 95-session NeuroBEM 口径核验、双阈值实测与 `v0.3.4` 核心冻结依据）
-4. **[test_math_properties.py](test_math_properties.py)** & **[../.github/workflows/math-tests.yml](../.github/workflows/math-tests.yml)**（16 项跨平台自动化数学单测，**16/16 全通过**，GitHub Actions 每次 push 自动运行验证）
-5. **[核心定理严格证明_v2.md](核心定理严格证明_v2.md)** / **[核心定理严格证明_v1.md](核心定理严格证明_v1.md)**（历史演进草稿存档，含人话线代导读笔记）
-6. **[研究立项方案与定理蓝图.md](研究立项方案与定理蓝图.md)**（研究总纲、文献对照与实验规划）
+4. **[Phase2_统一消融与开销报告.md](Phase2_统一消融与开销报告.md)**（⭐ Phase 2 冻结 `v0.3.4` 统一 6 项核心消融表、实测通信字节数/单步 `27.8 μs` 耗时、及 5 张 Elsevier 出版级主图交付清单）
+5. **[test_math_properties.py](test_math_properties.py)** & **[../.github/workflows/math-tests.yml](../.github/workflows/math-tests.yml)**（16 项跨平台自动化数学单测，**16/16 全通过**，GitHub Actions 每次 push 自动运行验证）
+6. **[核心定理严格证明_v2.md](核心定理严格证明_v2.md)** / **[核心定理严格证明_v1.md](核心定理严格证明_v1.md)**（历史演进草稿存档，含人话线代导读笔记）
+7. **[研究立项方案与定理蓝图.md](研究立项方案与定理蓝图.md)**（研究总纲、文献对照与实验规划）
 
 ---
 
