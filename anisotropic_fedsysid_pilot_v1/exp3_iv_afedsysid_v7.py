@@ -20,7 +20,8 @@ from scipy.optimize import minimize_scalar
 from scipy.linalg import cho_factor, cho_solve
 from threadpoolctl import threadpool_limits
 
-ROOT = Path(r"D:\UAV-Distributed-Diagnosis")
+PILOT_DIR = Path(__file__).resolve().parent
+ROOT = PILOT_DIR.parent
 V7 = ROOT / "federated_sysid_pilot_v7" / "results"
 sys.path.insert(0, str(ROOT / "federated_sysid_pilot_v7"))
 from arx import design, P, RIDGE, OFFSET  # noqa: E402

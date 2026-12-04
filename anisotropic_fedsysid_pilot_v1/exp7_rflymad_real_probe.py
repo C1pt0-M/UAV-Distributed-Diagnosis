@@ -17,6 +17,7 @@ Directly tests v0.2 (Bartlett-ACF Adaptive IV + 2-Group State/Input EB + Robust 
     - Evaluates on unseen REAL normal flights vs 235 REAL motor faults & 37 REAL gyroscope faults!
     - Strictly causal scoring; reports honest per-mission & overall AUROC, T2s@5%FAR, and FAR_tr!
 """
+import os
 import sys
 import time
 from pathlib import Path
@@ -26,8 +27,9 @@ import pandas as pd
 from sklearn.metrics import roc_auc_score
 from threadpoolctl import threadpool_limits
 
-BASE_DATA = Path(r"D:\UAV-Data\causal_input_v1")
-PILOT_DIR = Path(r"D:\UAV-Distributed-Diagnosis\anisotropic_fedsysid_pilot_v1")
+PILOT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = PILOT_DIR.parent
+BASE_DATA = Path(os.environ.get("RFLYMAD_CAUSAL_DIR", str(REPO_ROOT / "datasets" / "rflymad_causal_v1")))
 sys.path.insert(0, str(PILOT_DIR))
 import iv_afedsysid as iv  # noqa: E402
 import exp4a_rflysim_fault_loop as e4a  # noqa: E402

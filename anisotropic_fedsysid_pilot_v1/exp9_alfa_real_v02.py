@@ -402,14 +402,27 @@ def run_alfa_eval(flights, H=2, add_poison=False, res_source="iv", residual_iv_l
         print(f"{m:<20s} | {s.rmse.mean():10.4f} | {s.gain.mean():+13.1f}m | {int(s.neg.sum())}/{len(s)} ({s.neg.mean()*100:4.0f}%)")
 
     print("\n--- Part B: Unsupervised Online Causal Fault Detection on ALL 36 Real Mid-Flight Failures ---")
-    print(f"{'Method':<22s} | {'AUROC':>6s} | {'Rec@5%':>7s} | {'T2s@5%':>7s} | {'T5s@5%':>7s} | {'Delay':>6s} | {'Per-Fault AUROC (Eng/Ail/Rud/Elv)':>34s}")
+    print("  (AUROC is threshold-free; Rec@5%/T2s@5%/T5s@5%/Delay are evaluated at the matched 5% empirical pre-fault FPR ROC operating point.)")
+    print(f"{'Method':<22s} | {'AUROC (95% CI)':>19s} | {'Rec@5%':>7s} | {'T2s@5%':>7s} | {'T5s@5%':>7s} | {'Delay':>6s} | {'Per-Fault AUROC (Eng/Ail/Rud/Elv)':>34s}")
+    rng_boot = np.random.default_rng(2026)
+    deploy_rows = []
     for tag in ["Local (15s)", "FedAvg", "FedProx", "v0.1 2Grp(Avg)", "v0.3 RobSum (W-Fleet)", "v0.3 AdaptEWMA (A3)"]:
         recs = det_records[tag]
         npks = np.array([r["npk"] for r in recs])
         fpks = np.array([r["fpk"] for r in recs])
         auc = float(roc_auc_score(np.r_[np.zeros(len(npks)), np.ones(len(fpks))], np.r_[npks, fpks]))
+        # Flight-level paired bootstrap 95% CI (resampling flights as independent clusters, NOT frames)
+        n_tot = len(recs)
+        boot_aucs = []
+        for _ in range(1000):
+            idx = rng_boot.integers(0, n_tot, size=n_tot)
+            boot_aucs.append(float(roc_auc_score(np.r_[np.zeros(n_tot), np.ones(n_tot)], np.r_[npks[idx], fpks[idx]])))
+        ci_lo, ci_hi = float(np.quantile(boot_aucs, 0.025)), float(np.quantile(boot_aucs, 0.975))
+
         th5 = float(np.quantile(npks, 0.95))
         rec_c, t2_c, t5_c, dels = 0, 0, 0, []
+        # Strictly zero-leakage deployable threshold (th_tr calibrated ONLY on the 15s training normal segment!)
+        fa_tr_c, rec_tr_c, t2_tr_c, dels_tr = 0, 0, 0, []
         for r in recs:
             pre5 = e4a.first_confirmed_idx(r["sc"][r["pre_start"]:r["on_row"]], th5, 0)
             post5 = e4a.first_confirmed_idx(r["sc"], th5, r["on_row"])
@@ -419,6 +432,20 @@ def run_alfa_eval(flights, H=2, add_poison=False, res_source="iv", residual_iv_l
                 dels.append(dl)
                 if dl <= 2.0 + 1e-9: t2_c += 1
                 if dl <= 5.0 + 1e-9: t5_c += 1
+
+            th_tr = r["th_tr"]
+            pre_tr = e4a.first_confirmed_idx(r["sc"][r["pre_start"]:r["on_row"]], th_tr, 0)
+            post_tr = e4a.first_confirmed_idx(r["sc"], th_tr, r["on_row"])
+            if pre_tr is not None:
+                fa_tr_c += 1
+            elif post_tr is not None:
+                rec_tr_c += 1
+                dl_tr = (post_tr - r["on_row"]) * DT
+                dels_tr.append(dl_tr)
+                if dl_tr <= 2.0 + 1e-9: t2_tr_c += 1
+
+        deploy_rows.append((tag, fa_tr_c / n_tot * 100, rec_tr_c / n_tot * 100, t2_tr_c / n_tot * 100,
+                            float(np.median(dels_tr)) if dels_tr else np.nan))
         cat_aucs = []
         for c in ["engine", "aileron", "rudder", "elevator"]:
             cf = [r["fpk"] for r in recs if r["cat"] == c]
@@ -427,9 +454,13 @@ def run_alfa_eval(flights, H=2, add_poison=False, res_source="iv", residual_iv_l
                 cat_aucs.append(f"{ca:.2f}")
             else:
                 cat_aucs.append(" -- ")
-        n_tot = len(recs)
-        print(f"{tag:<22s} | {auc:6.3f} | {rec_c/n_tot*100:6.1f}% | {t2_c/n_tot*100:6.1f}% | {t5_c/n_tot*100:6.1f}% | "
+        print(f"{tag:<22s} | {auc:5.3f} [{ci_lo:.3f},{ci_hi:.3f}] | {rec_c/n_tot*100:6.1f}% | {t2_c/n_tot*100:6.1f}% | {t5_c/n_tot*100:6.1f}% | "
               f"{np.median(dels) if dels else np.nan:5.2f}s | {' / '.join(cat_aucs):>34s}")
+
+    print("\n--- Part B2: Strictly Causal Zero-Leakage Deployable Threshold (th_tr calibrated ONLY on 15s training normal) ---")
+    print(f"{'Method':<22s} | {'Pre-Fault FAR':>14s} | {'Clean Rec_tr':>13s} | {'T2s_tr':>8s} | {'Med Delay_tr':>12s}")
+    for tag, far_p, rec_p, t2_p, dl_p in deploy_rows:
+        print(f"{tag:<22s} | {far_p:13.1f}% | {rec_p:12.1f}% | {t2_p:7.1f}% | {dl_p:11.2f}s")
 
 
 def main():
