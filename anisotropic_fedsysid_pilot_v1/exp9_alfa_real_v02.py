@@ -292,6 +292,7 @@ def run_alfa_eval(flights, H=2, add_poison=False, res_source="iv", residual_iv_l
             tgt_raw = build_arx(day_norms[0], H=H, start_idx=0, end_idx=min(300, len(day_norms[0]["states"])))
             donor_raws = [build_arx(f, H=H) for f in other_norms]
             donor_raws = [x for x in donor_raws if x is not None]
+            n_clean_donors = len(donor_raws)
 
             # Optional realistic contamination: 2 unlabeled FAULTY flights (post-fault + 3x precision) mixed into donor pool!
             if add_poison:
@@ -312,7 +313,7 @@ def run_alfa_eval(flights, H=2, add_poison=False, res_source="iv", residual_iv_l
                                  res_source=res_source, residual_iv_lag=residual_iv_lag, fixed_lag=fixed_lag)
                      for ds in donor_stds]
             t_diags.append(bt["iv_diag"])
-            d_diags.extend([b["iv_diag"] for b in dblks[:len(other_norms)]])
+            d_diags.extend([b["iv_diag"] for b in dblks[:n_clean_donors]])
             if add_poison:
                 # Inflate the last 2 poisoned donors' precision 3x (Byzantine attack on ALFA!)
                 for b in dblks[-2:]:
