@@ -4,6 +4,8 @@ datasets/neurobem/
 
 # Local private review logs & LaTeX build artifacts
 paper/review_logs/
+paper/overleaf_*.zip
+paper/draft_cep/main.pdf
 *.aux
 *.bbl
 *.blg

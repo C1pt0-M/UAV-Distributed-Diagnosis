@@ -1,0 +1,44 @@
+name: Build LaTeX Paper (CEP) & Overleaf Bundle
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'paper/**'
+      - 'anisotropic_fedsysid_pilot_v1/figures/*.pdf'
+      - '.github/workflows/build-paper.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'paper/**'
+      - 'anisotropic_fedsysid_pilot_v1/figures/*.pdf'
+  workflow_dispatch:
+
+jobs:
+  build-latex:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Overleaf-ready ZIP bundle
+        run: python3 paper/build_overleaf_zip.py
+
+      - name: Compile LaTeX manuscript (elsarticle)
+        uses: xu-cheng/latex-action@v3
+        with:
+          working_directory: paper/draft_cep
+          root_file: main.tex
+          args: -pdf -interaction=nonstopmode -file-line-error
+
+      - name: Upload compiled PDF preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: paper-cep-pdf
+          path: paper/draft_cep/main.pdf
+
+      - name: Upload Overleaf-ready ZIP bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: overleaf-cep-bundle
+          path: paper/overleaf_cep.zip
