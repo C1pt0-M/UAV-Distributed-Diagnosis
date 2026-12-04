@@ -119,7 +119,10 @@ def std_xy(x_list, y_list, mu, sd):
     return out_x, y_list
 
 
-def build_block(x_list, y_list, p_diag, min_lag=5, max_lag=11, need_iv=True, res_source="iv", residual_iv_lag=None):
+def build_block(
+    x_list, y_list, p_diag, min_lag=5, max_lag=11, need_iv=True,
+    res_source="iv", residual_iv_lag=None, fixed_lag=None,
+):
     xf = np.vstack(x_list)
     yf = np.vstack(y_list)
     n, d = xf.shape
@@ -130,9 +133,7 @@ def build_block(x_list, y_list, p_diag, min_lag=5, max_lag=11, need_iv=True, res
     res_lag = int(min_lag if residual_iv_lag is None else residual_iv_lag)
     iv_diag = iv.diagnose_iv_identifiability(x_list, lag=res_lag)
     if res_source == "iv":
-        # v0.3.3 (R16/F1): Independent `residual_iv_lag` for 1st-stage 2SLS/IV residuals.
-        # Only satisfies T3-A consistency if Gamma_ZX is full-rank AND residual_iv_lag >= L_x + m_e;
-        # otherwise explicitly categorized via iv_diag as finite-sample approximation!
+        # v0.3.4 (R16/F1): Independent `residual_iv_lag` for 1st-stage 2SLS/IV residuals.
         res_hac, _ = iv.compute_first_stage_iv_residuals(x_list, y_list, RIDGE, p_diag, lag=res_lag)
     elif res_source == "ridge":
         res_hac = res_ridge
@@ -148,8 +149,11 @@ def build_block(x_list, y_list, p_diag, min_lag=5, max_lag=11, need_iv=True, res
         Sj = np.linalg.inv(Aj + np.diag(l0)); Sj = 0.5 * (Sj + Sj.T)
         Aj1.append(Aj); bj1.append(bj); Sig1.append(Sj); th1.append(Sj @ bj)
 
-    # v0.3.3 adaptive lag + decoupled Newey-West HAC
-    lags = iv.select_adaptive_iv_lag(res_hac, min_lag=min_lag, max_lag=max_lag)
+    # v0.3.4: Optional fixed_lag (T3-A path) vs default A1 Bartlett-ACF adaptive lag (empirical branch)
+    if fixed_lag is not None:
+        lags = [int(fixed_lag)] * 3
+    else:
+        lags = iv.select_adaptive_iv_lag(res_hac, min_lag=min_lag, max_lag=max_lag)
     s2_2 = iv.hac_variance_flights_per_axis(res_hac, [iv.newey_west_bandwidth(n, min_bw=L) for L in lags])
     Aj2, bj2, Sig2, th2 = [], [], [], []
     for a in range(3):
@@ -161,10 +165,13 @@ def build_block(x_list, y_list, p_diag, min_lag=5, max_lag=11, need_iv=True, res
     iv1, iv2 = None, None
     if need_iv:
         iv1 = iv.build_iv_compressed(x_list, y_list, s2_1, RIDGE, p_diag, lag=min_lag)
-        At2, bt2, st2, _, _ = iv.build_iv_compressed_adaptive(x_list, y_list, res_hac, RIDGE, p_diag, min_lag=min_lag, max_lag=max_lag)
+        At2, bt2, st2, _, _ = iv.build_iv_compressed_adaptive(
+            x_list, y_list, res_hac, RIDGE, p_diag, min_lag=min_lag, max_lag=max_lag, fixed_lag=fixed_lag
+        )
         iv2 = (At2, bt2, st2)
     return dict(n=n, G=G, h=h, W=W, s2_1=s2_1, Aj1=Aj1, bj1=bj1, Sig1=Sig1, th1=th1, iv1=iv1,
-                s2_2=s2_2, Aj2=Aj2, bj2=bj2, Sig2=Sig2, th2=th2, iv2=iv2, lags=lags, iv_diag=iv_diag)
+                s2_2=s2_2, Aj2=Aj2, bj2=bj2, Sig2=Sig2, th2=th2, iv2=iv2, lags=lags,
+                iv_diag=iv_diag, res_lag=res_lag)
 
 
 def eval_rmse(W, x_list, y_list):
@@ -172,7 +179,10 @@ def eval_rmse(W, x_list, y_list):
     return np.sqrt(np.mean(errs ** 2, axis=0))
 
 
-def make_poisoned_real_donor(segs, H, use_dmot, mu, sd, p_diag, kind="yaw_3x_inflated", res_source="iv"):
+def make_poisoned_real_donor(
+    segs, H, use_dmot, mu, sd, p_diag, kind="yaw_3x_inflated",
+    res_source="iv", residual_iv_lag=None, fixed_lag=None,
+):
     """Create a realistic faulty/poisoned real donor (e.g., corrupted yaw actuator gain or inverted yaw + 3x precision inflation)."""
     x_list, y_list = build_arx_from_segs(segs, H=H, use_dmot=use_dmot)
     # Corrupt ONLY yaw output (real-world inverted or 3x-miscalibrated yaw torque/gyro!)
@@ -185,7 +195,9 @@ def make_poisoned_real_donor(segs, H, use_dmot, mu, sd, p_diag, kind="yaw_3x_inf
             yb[:, 2] *= -1.0
         y_bad.append(yb)
     xs, ys = std_xy(x_list, y_bad, mu, sd)
-    b = build_block(xs, ys, p_diag, need_iv=False, res_source=res_source)
+    # C3: Propagate residual_iv_lag & fixed_lag consistently to poisoned donors too!
+    b = build_block(xs, ys, p_diag, need_iv=False, res_source=res_source,
+                    residual_iv_lag=residual_iv_lag, fixed_lag=fixed_lag)
     if kind == "yaw_3x_inflated":
         b["G"] = b["G"] * 3.0; b["h"] = b["h"] * 3.0; b["n"] = b["n"] * 3
         for k in ["Aj1", "bj1", "Aj2", "bj2"]: b[k] = [v * 3.0 for v in b[k]]
@@ -193,7 +205,7 @@ def make_poisoned_real_donor(segs, H, use_dmot, mu, sd, p_diag, kind="yaw_3x_inf
     return b
 
 
-def run_benchmark(sess_segs, meta, H=1, use_dmot=True, res_source="iv", residual_iv_lag=None):
+def run_benchmark(sess_segs, meta, H=1, use_dmot=True, res_source="iv", residual_iv_lag=None, fixed_lag=None):
     d = 43 if use_dmot else 39
     p_diag = iv.make_penalty_diag(d, unpenalized_intercept=True)
     # Exact same domain-agnostic 2-Group partition: State A (gyro + Euler quad) vs Input B (motors)
@@ -212,13 +224,9 @@ def run_benchmark(sess_segs, meta, H=1, use_dmot=True, res_source="iv", residual
     lowyaw_donor_sess = list(meta_s.iloc[12:18]["sess"])
 
     res_lag_eff = 5 if residual_iv_lag is None else int(residual_iv_lag)
-    res_note = (
-        f"1st-stage IV (lag={res_lag_eff}; see Gamma_ZX identifiability diag below)"
-        if res_source == "iv"
-        else "pooled Ridge (finite-sample approx)"
-    )
+    lag_mode_str = f"fixed_lag={fixed_lag}" if fixed_lag is not None else "A1_adaptive(5..11)"
     print(f"\n" + "=" * 96)
-    print(f"EXP 8: ETH NeuroBEM REAL QUADROTOR BENCHMARK | H={H} ({H*20} ms) | d={d} | res_source={res_note}")
+    print(f"EXP 8: ETH NeuroBEM REAL QUADROTOR | H={H} ({H*20} ms) | d={d} | res={res_source}(lag={res_lag_eff}) | iv_lag={lag_mode_str}")
     print(f"Targets: 12 low-yaw real sessions (r_std {meta_s.iloc[0].r_std:.3f}..{meta_s.iloc[11].r_std:.3f} rad/s)")
     print(f"Donors : 10 rich-yaw (r_std > 0.20) + 6 low-yaw real sessions | Test: 15 unseen agile sessions")
     print("=" * 96, flush=True)
@@ -232,37 +240,58 @@ def run_benchmark(sess_segs, meta, H=1, use_dmot=True, res_source="iv", residual
     te_x = [x for s in test_sess for x in std_xy(*raw_xy[s], mu, sd)[0]]
     te_y = [y for s in test_sess for y in raw_xy[s][1]]
 
-    # Build clean donor pool: 10 rich-yaw real sessions + 6 low-yaw real sessions = 16 real donor sessions!
-    clean_donors = [build_block(*std_xy(*raw_xy[s], mu, sd), p_diag, need_iv=False, res_source=res_source, residual_iv_lag=res_lag_eff)
-                    for s in rich_donor_sess[:10] + lowyaw_donor_sess]
-    # Also build poisoned real donors from disjoint rich sessions (rich_donor_sess[10:13])!
-    p_inv = [make_poisoned_real_donor(sess_segs[rich_donor_sess[10]], H, use_dmot, mu, sd, p_diag, "yaw_invert", res_source=res_source)]
-    p_byz = [make_poisoned_real_donor(sess_segs[s], H, use_dmot, mu, sd, p_diag, "yaw_3x_inflated", res_source=res_source)
-             for s in rich_donor_sess[10:13]]  # 3 colluding Byzantine donors!
+    # Build clean donor pool: 10 rich-yaw + 6 low-yaw = 16 honest real donor sessions
+    clean_donors = [
+        build_block(*std_xy(*raw_xy[s], mu, sd), p_diag, need_iv=False,
+                    res_source=res_source, residual_iv_lag=res_lag_eff, fixed_lag=fixed_lag)
+        for s in rich_donor_sess[:10] + lowyaw_donor_sess
+    ]
+    # C3: Pass res_lag_eff & fixed_lag consistently to poisoned donors too!
+    p_inv = [make_poisoned_real_donor(sess_segs[rich_donor_sess[10]], H, use_dmot, mu, sd, p_diag,
+                                      "yaw_invert", res_source=res_source, residual_iv_lag=res_lag_eff, fixed_lag=fixed_lag)]
+    p_byz = [make_poisoned_real_donor(sess_segs[s], H, use_dmot, mu, sd, p_diag,
+                                      "yaw_3x_inflated", res_source=res_source, residual_iv_lag=res_lag_eff, fixed_lag=fixed_lag)
+             for s in rich_donor_sess[10:13]]
 
     # Oracle trained on all 10 rich-yaw donor sessions combined
     ora_x = [x for s in rich_donor_sess[:10] for x in std_xy(*raw_xy[s], mu, sd)[0]]
     ora_y = [y for s in rich_donor_sess[:10] for y in raw_xy[s][1]]
-    b_ora = build_block(ora_x, ora_y, p_diag, need_iv=False, res_source=res_source, residual_iv_lag=res_lag_eff)
+    b_ora = build_block(ora_x, ora_y, p_diag, need_iv=False, res_source=res_source,
+                        residual_iv_lag=res_lag_eff, fixed_lag=fixed_lag)
     ora_r = eval_rmse(b_ora["W"], te_x, te_y)
     print(f"Reference Oracle (10 rich-yaw real sessions pooled) Test RMSE (p/q/r): "
           f"{ora_r[0]:.4f} / {ora_r[1]:.4f} / {ora_r[2]:.4f}", flush=True)
 
-    # Pre-build target blocks & print F2 Identifiability Diagnostic Summary
-    t_blks = {s: build_block(*std_xy(*raw_xy[s], mu, sd), p_diag, need_iv=True, res_source=res_source, residual_iv_lag=res_lag_eff) for s in target_sess}
+    # Pre-build target blocks & print C1/C2 3-part Identifiability & Applicability Diagnostic
+    t_blks = {
+        s: build_block(*std_xy(*raw_xy[s], mu, sd), p_diag, need_iv=True,
+                       res_source=res_source, residual_iv_lag=res_lag_eff, fixed_lag=fixed_lag)
+        for s in target_sess
+    }
     t_diags = [t_blks[s]["iv_diag"] for s in target_sess]
-    d_diags = [b["iv_diag"] for b in clean_donors[:10]]
+    d_all_diags = [b["iv_diag"] for b in clean_donors]       # ALL 16 honest donors (10 rich + 6 low-yaw)
+    d_rich_diags = d_all_diags[:10]
+    d_low_diags = d_all_diags[10:]
+    p_diags = [b["iv_diag"] for b in p_inv + p_byz]
     t_full = sum(int(x["is_full_rank"]) for x in t_diags)
-    d_full = sum(int(x["is_full_rank"]) for x in d_diags)
-    regime_lbl = (
-        "T3-A conditional branch"
-        if (res_source == "iv" and t_full == len(t_diags))
-        else ("Finite-sample weak-excitation IV approx" if res_source == "iv" else "Finite-sample Ridge approx")
+    d_full_all = sum(int(x["is_full_rank"]) for x in d_all_diags)
+    empirical_id_ok = (t_full == len(t_diags)) and (d_full_all == len(d_all_diags))
+    # C1/C2: Empirical full-rank alone NEVER certifies population E[z_t eta_t]=0, and A1 adaptive lag
+    # belongs to the empirical A1 algorithm branch rather than fixed-lag T3-A!
+    branch_lbl = (
+        "A1 adaptive empirical branch (weak-excitation finite-sample approx)"
+        if fixed_lag is None
+        else ("Fixed-lag empirical approx (real-data E[z_t eta_t]=0 unverified)" if empirical_id_ok else "Fixed-lag weak-excitation approx")
     )
-    print(f"[F2 Gamma_ZX Diag | lag={res_lag_eff}] Targets: full_rank={t_full}/{len(t_diags)}, "
-          f"med_smin={np.median([x['s_min'] for x in t_diags]):.2e}, med_cond={np.median([x['cond'] for x in t_diags]):.1e}, "
-          f"med_rank={np.median([x['num_rank'] for x in t_diags]):.0f}/{d} | "
-          f"Rich Donors: full_rank={d_full}/{len(d_diags)}, med_smin={np.median([x['s_min'] for x in d_diags]):.2e} -> Regime: {regime_lbl}", flush=True)
+    print(
+        f"[C1/C2 Gamma_ZX Diag | res_lag={res_lag_eff}] Targets={t_full}/{len(t_diags)} (med_rank={np.median([x['num_rank'] for x in t_diags]):.0f}/{d}, "
+        f"med_cond={np.median([x['cond'] for x in t_diags]):.1e}) | "
+        f"ALL Clean Donors={d_full_all}/{len(d_all_diags)} (rich={sum(int(x['is_full_rank']) for x in d_rich_diags)}/10, "
+        f"lowyaw={sum(int(x['is_full_rank']) for x in d_low_diags)}/6) | "
+        f"Poisoned={sum(int(x['is_full_rank']) for x in p_diags)}/{len(p_diags)} (res_lags={sorted(set(b['res_lag'] for b in clean_donors + p_inv + p_byz))})\n"
+        f"  -> empirical_id_ok={empirical_id_ok} | instrument_validity=assumed/unverified_on_real_data | branch={branch_lbl}",
+        flush=True,
+    )
 
     scenarios = [
         ("N1: Clean Real Fleet (10 rich-yaw + 6 low-yaw real sessions -> 12 low-yaw targets)", clean_donors),
@@ -339,6 +368,8 @@ def main():
                     help="Residual source for GMM-HAC: 'iv' (1st-stage 2SLS), 'ridge' (approx), or 'both'")
     ap.add_argument("--res-iv-lag", type=int, default=5,
                     help="Independent lag for 1st-stage IV residual estimator (must satisfy lag >= L_x + m_e for T3-A)")
+    ap.add_argument("--fixed-lag", type=int, default=None,
+                    help="Optional fixed IV compression lag (omitted -> A1 adaptive lag empirical branch)")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -347,8 +378,10 @@ def main():
     print(f"Loaded {len(meta)} sessions in {time.time()-t0:.1f}s.", flush=True)
     sources = ["iv", "ridge"] if args.res_source == "both" else [args.res_source]
     for src in sources:
-        run_benchmark(sess_segs, meta, H=1, use_dmot=True, res_source=src, residual_iv_lag=args.res_iv_lag)
-        run_benchmark(sess_segs, meta, H=5, use_dmot=True, res_source=src, residual_iv_lag=args.res_iv_lag)
+        run_benchmark(sess_segs, meta, H=1, use_dmot=True, res_source=src,
+                      residual_iv_lag=args.res_iv_lag, fixed_lag=args.fixed_lag)
+        run_benchmark(sess_segs, meta, H=5, use_dmot=True, res_source=src,
+                      residual_iv_lag=args.res_iv_lag, fixed_lag=args.fixed_lag)
     print(f"\n[Exp 8 finished in {time.time()-t0:.1f}s]", flush=True)
 
 

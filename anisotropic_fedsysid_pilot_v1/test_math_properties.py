@@ -397,26 +397,27 @@ def test_r7_r18_fixed_vs_vanishing_gmm_and_intercept():
     assert c_errs_van[10000][1] < 1e-4 and c_errs_van[10000][2] < c_errs_van[1000][2] < 1e-7
     assert c_errs_fix[10000][0] > 0.5
 
-    # F6: Scale-invariance check under tiny output units (scale=1e-5 -> Omega_q ~ 1e-10 << 1, S_gmm << 1)!
-    # Under pure scale-relative floor 1e-14 * max_val (Route B), scaling (y, eta, theta) by 1e-5 leaves Q invariant!
+    # F6/C4: Multi-order-of-magnitude scale-invariance check within non-degenerate range (s2_hac > 1e-12, max_val > 1e-30):
+    # Test scales 1e-5, 1e-2, 1e+2, 1e+5 (10 orders of magnitude!) vs unit scale 1.0!
     X_sc = np.hstack([np.ones((2000, 1)), rng.normal(size=(2000, d - 1))])
     eta_u = rng.normal(size=2000)
     y_u = (X_sc @ theta_true + eta_u)[:, None]
-    sc = 1e-5
-    A_t1, b_t1, s_t1, _, _ = iv.build_iv_compressed_adaptive(
-        [X_sc], [y_u * sc], [eta_u[:, None] * sc], ridge=1e-6, p_diag=p_diag, fixed_lag=5, hac_bw="newey_west", gmm_reg="vanishing"
-    )
-    A_t2, b_t2, s_t2, _, _ = iv.build_iv_compressed_adaptive(
+    A_ref, b_ref, s_ref, _, _ = iv.build_iv_compressed_adaptive(
         [X_sc], [y_u], [eta_u[:, None]], ridge=1e-6, p_diag=p_diag, fixed_lag=5, hac_bw="newey_west", gmm_reg="vanishing"
     )
-    th_sc = theta_true * sc
-    q1 = max(0.0, float(s_t1[0] - 2 * b_t1[0] @ th_sc + th_sc @ (A_t1[0] @ th_sc)))
-    q2 = max(0.0, float(s_t2[0] - 2 * b_t2[0] @ theta_true + theta_true @ (A_t2[0] @ theta_true)))
-    scale_rel_err = abs(q1 - q2) / max(abs(q2), 1e-12)
-    assert scale_rel_err < 1e-8, f"F6 scale invariance failed: q_tiny={q1}, q_unit={q2}"
-    print(f"[PASS] Test 9 (R7/R18/F6 Fixed vs Vanishing GMM + Intercept Floor + Scale Invariance):")
+    q_ref = max(0.0, float(s_ref[0] - 2 * b_ref[0] @ theta_true + theta_true @ (A_ref[0] @ theta_true)))
+    max_scale_err = 0.0
+    for sc in (1e-5, 1e-2, 1e2, 1e5):
+        A_s, b_s, s_s, _, _ = iv.build_iv_compressed_adaptive(
+            [X_sc], [y_u * sc], [eta_u[:, None] * sc], ridge=1e-6, p_diag=p_diag, fixed_lag=5, hac_bw="newey_west", gmm_reg="vanishing"
+        )
+        th_sc = theta_true * sc
+        q_s = max(0.0, float(s_s[0] - 2 * b_s[0] @ th_sc + th_sc @ (A_s[0] @ th_sc)))
+        max_scale_err = max(max_scale_err, abs(q_s - q_ref) / max(abs(q_ref), 1e-12))
+    assert max_scale_err < 1e-8, f"F6/C4 multi-scale invariance failed: max_err={max_scale_err}"
+    print(f"[PASS] Test 9 (R7/R18/F6/C4 Fixed vs Vanishing GMM + Intercept Floor + 10-Decade Scale Invariance):")
     print(f"       Fixed: mean(10k)={mf_10k:.2f}, ||C_n-I||={c_errs_fix[10000][0]:.3f} | "
-          f"Vanishing: mean(1k->10k)={mv_1k:.2f}->{mv_10k:.2f}, eps0={c_errs_van[1000][2]:.1e}->{c_errs_van[10000][2]:.1e}, tiny_scale_err={scale_rel_err:.1e}")
+          f"Vanishing: mean(1k->10k)={mv_1k:.2f}->{mv_10k:.2f}, eps0={c_errs_van[1000][2]:.1e}->{c_errs_van[10000][2]:.1e}, 10dec_scale_err={max_scale_err:.1e}")
 
 
 def test_r5_r17_r26_residual_sensitivity_and_hac_decay():

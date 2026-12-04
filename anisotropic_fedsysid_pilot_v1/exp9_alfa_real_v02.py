@@ -172,7 +172,10 @@ def apply_std(x, y, mu, sd, y_sd):
     return xs, ys
 
 
-def build_block(xy_list, p_diag, min_lag=5, max_lag=12, need_iv=True, res_source="iv", residual_iv_lag=None):
+def build_block(
+    xy_list, p_diag, min_lag=5, max_lag=12, need_iv=True,
+    res_source="iv", residual_iv_lag=None, fixed_lag=None,
+):
     x_list = [x for x, _ in xy_list]
     y_list = [y for _, y in xy_list]
     xf, yf = np.vstack(x_list), np.vstack(y_list)
@@ -184,7 +187,6 @@ def build_block(xy_list, p_diag, min_lag=5, max_lag=12, need_iv=True, res_source
     res_lag = int(min_lag if residual_iv_lag is None else residual_iv_lag)
     iv_diag = iv.diagnose_iv_identifiability(x_list, lag=res_lag)
     if res_source == "iv":
-        # v0.3.3 (R16/F1): Independent `residual_iv_lag` for 1st-stage 2SLS/IV residuals.
         res_hac, _ = iv.compute_first_stage_iv_residuals(x_list, y_list, RIDGE, p_diag, lag=res_lag)
     elif res_source == "ridge":
         res_hac = res_ridge
@@ -200,8 +202,11 @@ def build_block(xy_list, p_diag, min_lag=5, max_lag=12, need_iv=True, res_source
         Sj = np.linalg.inv(Aj + np.diag(l0)); Sj = 0.5 * (Sj + Sj.T)
         Aj1.append(Aj); bj1.append(bj); Sig1.append(Sj); th1.append(Sj @ bj)
 
-    # v0.3.3 adaptive lag + decoupled Newey-West HAC
-    lags = iv.select_adaptive_iv_lag(res_hac, min_lag=min_lag, max_lag=max_lag)
+    # v0.3.4: Optional fixed_lag vs default A1 Bartlett-ACF adaptive lag
+    if fixed_lag is not None:
+        lags = [int(fixed_lag)] * n_out
+    else:
+        lags = iv.select_adaptive_iv_lag(res_hac, min_lag=min_lag, max_lag=max_lag)
     s2_2 = iv.hac_variance_flights_per_axis(res_hac, [iv.newey_west_bandwidth(n, min_bw=L) for L in lags])
     Aj2, bj2, Sig2, th2 = [], [], [], []
     for a in range(n_out):
@@ -213,11 +218,14 @@ def build_block(xy_list, p_diag, min_lag=5, max_lag=12, need_iv=True, res_source
     iv1, iv2 = None, None
     if need_iv:
         iv1 = iv.build_iv_compressed(x_list, y_list, s2_1, RIDGE, p_diag, lag=min_lag)
-        At2, bt2, st2, _, _ = iv.build_iv_compressed_adaptive(x_list, y_list, res_hac, RIDGE, p_diag, min_lag=min_lag, max_lag=max_lag)
+        At2, bt2, st2, _, _ = iv.build_iv_compressed_adaptive(
+            x_list, y_list, res_hac, RIDGE, p_diag, min_lag=min_lag, max_lag=max_lag, fixed_lag=fixed_lag
+        )
         iv2 = (At2, bt2, st2)
     return dict(n=n, G=G, h=h, W=W, x_list=x_list, y_list=y_list,
                 s2_1=s2_1, Aj1=Aj1, bj1=bj1, Sig1=Sig1, th1=th1, iv1=iv1,
-                s2_2=s2_2, Aj2=Aj2, bj2=bj2, Sig2=Sig2, th2=th2, iv2=iv2, lags=lags, iv_diag=iv_diag)
+                s2_2=s2_2, Aj2=Aj2, bj2=bj2, Sig2=Sig2, th2=th2, iv2=iv2, lags=lags,
+                iv_diag=iv_diag, res_lag=res_lag)
 
 
 def fit_all(bt, dblks, blocks_2grp, p_diag):
@@ -261,7 +269,7 @@ def fit_all(bt, dblks, blocks_2grp, p_diag):
     }
 
 
-def run_alfa_eval(flights, H=2, add_poison=False, res_source="iv", residual_iv_lag=5):
+def run_alfa_eval(flights, H=2, add_poison=False, res_source="iv", residual_iv_lag=5, fixed_lag=None):
     d = 46
     p_diag = iv.make_penalty_diag(d, unpenalized_intercept=True)
     blocks_2grp = [list(range(1, 31)), list(range(31, 46))]
@@ -298,8 +306,11 @@ def run_alfa_eval(flights, H=2, add_poison=False, res_source="iv", residual_iv_l
             tgt_std = [apply_std(tgt_raw[0], tgt_raw[1], mu, sd, y_sd)]
             donor_stds = [[apply_std(x, y, mu, sd, y_sd)] for x, y in donor_raws]
 
-            bt = build_block(tgt_std, p_diag, min_lag=5, max_lag=12, need_iv=True, res_source=res_source, residual_iv_lag=residual_iv_lag)
-            dblks = [build_block(ds, p_diag, min_lag=5, max_lag=12, need_iv=False, res_source=res_source, residual_iv_lag=residual_iv_lag) for ds in donor_stds]
+            bt = build_block(tgt_std, p_diag, min_lag=5, max_lag=12, need_iv=True,
+                             res_source=res_source, residual_iv_lag=residual_iv_lag, fixed_lag=fixed_lag)
+            dblks = [build_block(ds, p_diag, min_lag=5, max_lag=12, need_iv=False,
+                                 res_source=res_source, residual_iv_lag=residual_iv_lag, fixed_lag=fixed_lag)
+                     for ds in donor_stds]
             t_diags.append(bt["iv_diag"])
             d_diags.extend([b["iv_diag"] for b in dblks[:len(other_norms)]])
             if add_poison:
@@ -369,16 +380,18 @@ def run_alfa_eval(flights, H=2, add_poison=False, res_source="iv", residual_iv_l
     tag_s = "CONTAMINATED (+2 Byzantine/Faulty Donors)" if add_poison else "CLEAN Cross-Day Real Donors"
     t_full = sum(int(x["is_full_rank"]) for x in t_diags)
     d_full = sum(int(x["is_full_rank"]) for x in d_diags)
-    regime_lbl = (
-        "T3-A conditional branch"
-        if (res_source == "iv" and t_full == len(t_diags))
-        else ("Finite-sample weak-excitation IV approx" if res_source == "iv" else "Finite-sample Ridge approx")
+    empirical_id_ok = (t_full == len(t_diags)) and (d_full == len(d_diags))
+    lag_mode_str = f"fixed_lag={fixed_lag}" if fixed_lag is not None else "A1_adaptive(5..12)"
+    branch_lbl = (
+        "A1 adaptive empirical branch (weak-excitation finite-sample approx)"
+        if fixed_lag is None
+        else ("Fixed-lag empirical approx (real-data E[z_t eta_t]=0 unverified)" if empirical_id_ok else "Fixed-lag weak-excitation approx")
     )
     print("\n" + "=" * 98)
-    print(f"EXP 9: CMU ALFA REAL OUTDOOR FIXED-WING | H={H} ({H*50} ms) | {tag_s} | res={res_source} (lag={residual_iv_lag})")
-    print(f"[F2 Gamma_ZX Diag] Targets(15s): full_rank={t_full}/{len(t_diags)}, med_smin={np.median([x['s_min'] for x in t_diags]):.2e}, "
-          f"med_cond={np.median([x['cond'] for x in t_diags]):.1e}, med_rank={np.median([x['num_rank'] for x in t_diags]):.0f}/{d} | "
-          f"Donors: full_rank={d_full}/{len(d_diags)} -> Regime: {regime_lbl}")
+    print(f"EXP 9: CMU ALFA REAL OUTDOOR FIXED-WING | H={H} ({H*50} ms) | {tag_s} | res={res_source}(lag={residual_iv_lag}) | iv_lag={lag_mode_str}")
+    print(f"[C1/C2 Gamma_ZX Diag] Targets(15s)={t_full}/{len(t_diags)} (med_rank={np.median([x['num_rank'] for x in t_diags]):.0f}/{d}, "
+          f"med_cond={np.median([x['cond'] for x in t_diags]):.1e}) | ALL Clean Donors={d_full}/{len(d_diags)}\n"
+          f"  -> empirical_id_ok={empirical_id_ok} | instrument_validity=assumed/unverified_on_real_data | branch={branch_lbl}")
     print("=" * 98)
     sdf = pd.DataFrame(sys_rows)
     print("\n--- Part A: Held-Out Cross-Day Real 6-Channel Dynamics Prediction (Normalized RMSE) ---")
@@ -425,6 +438,8 @@ def main():
                     help="Residual source for GMM-HAC: 'iv' (1st-stage 2SLS), 'ridge' (approx), or 'both'")
     ap.add_argument("--res-iv-lag", type=int, default=5,
                     help="Independent lag for 1st-stage IV residual estimator (must satisfy lag >= L_x + m_e for T3-A)")
+    ap.add_argument("--fixed-lag", type=int, default=None,
+                    help="Optional fixed IV compression lag (omitted -> A1 adaptive lag empirical branch)")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -434,9 +449,12 @@ def main():
     print(f"Loaded {len(flights)} labeled ALFA real outdoor flights across {len(set(f['day'] for f in flights))} flight days in {time.time()-t0:.1f}s.", flush=True)
     sources = ["iv", "ridge"] if args.res_source == "both" else [args.res_source]
     for src in sources:
-        run_alfa_eval(flights, H=4, add_poison=False, res_source=src, residual_iv_lag=args.res_iv_lag)
-        run_alfa_eval(flights, H=4, add_poison=True, res_source=src, residual_iv_lag=args.res_iv_lag)
-        run_alfa_eval(flights, H=10, add_poison=False, res_source=src, residual_iv_lag=args.res_iv_lag)
+        run_alfa_eval(flights, H=4, add_poison=False, res_source=src,
+                      residual_iv_lag=args.res_iv_lag, fixed_lag=args.fixed_lag)
+        run_alfa_eval(flights, H=4, add_poison=True, res_source=src,
+                      residual_iv_lag=args.res_iv_lag, fixed_lag=args.fixed_lag)
+        run_alfa_eval(flights, H=10, add_poison=False, res_source=src,
+                      residual_iv_lag=args.res_iv_lag, fixed_lag=args.fixed_lag)
     print(f"\n[Exp 9 finished in {time.time()-t0:.1f}s]", flush=True)
 
 

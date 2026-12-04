@@ -369,7 +369,8 @@ def build_iv_compressed_adaptive(
             d_dim = int(len(p_diag))
             hac_scale = np.sqrt(float(d_dim * max(L_nw_a, 1)) / max(float(n_iv), 1.0))
             lam_n = float(ridge) * hac_scale
-            # R18: Strictly vanishing numerical floor on unpenalized intercept (p_diag == 0) so C_n -> I_d!
+            # R18/C4: Strictly vanishing intercept floor within non-degenerate scale (s2_hac > 1e-12;
+            # absolute 1e-12 floor is a degenerate zero-variance numerical fallback only).
             eps_intercept = (1e-10 * hac_scale) * max(s2_hac[a], 1e-12)
         elif gmm_reg == "fixed":
             lam_n = float(ridge)
@@ -382,8 +383,8 @@ def build_iv_compressed_adaptive(
         S_gmm = float(n_iv) * (Om_q + np.diag(reg_diag))
         S_gmm = 0.5 * (S_gmm + S_gmm.T)
         vals, vecs = np.linalg.eigh(S_gmm)
-        # F6 (Route B): Pure scale-relative float64 safeguard (zero absolute threshold bias for
-        # small-unit matrices; inactive asymptotically whenever cond(Omega_q) < 1e14).
+        # F6/C4 (Route A): Scale-relative float64 safeguard within non-degenerate range
+        # (max_val > 1e-30 and s2_hac > 1e-12); below 1e-30, absolute fallback 1e-12 guards zero matrices.
         max_val = float(np.max(vals)) if len(vals) > 0 else 0.0
         if max_val <= 1e-30:
             vals = np.full_like(vals, 1e-12)
