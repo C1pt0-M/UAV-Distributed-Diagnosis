@@ -2,6 +2,18 @@
 datasets/alfa/
 datasets/neurobem/
 
+# Local private review logs & LaTeX build artifacts
+paper/review_logs/
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.synctex.gz
+*.toc
+
 # Compiled binaries, archives, and caches
 __pycache__/
 *.py[cod]

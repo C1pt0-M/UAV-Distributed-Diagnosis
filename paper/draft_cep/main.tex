@@ -1,0 +1,83 @@
+\documentclass[review,12pt]{elsarticle}
+
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{lineno}
+\usepackage[hidelinks]{hyperref}
+
+\newtheorem{lemma}{Lemma}
+\newtheorem{theorem}{Theorem}
+\newtheorem{assumption}{Assumption}
+\newtheorem{remark}{Remark}
+
+\journal{Control Engineering Practice}
+
+\begin{document}
+
+\begin{frontmatter}
+
+\title{Instrumental-Variable Anisotropic Federated System Identification for UAV Fault Diagnosis under Limited Excitation}
+
+\author[xju]{First Author\corref{cor1}}
+\cortext[cor1]{Corresponding author.}
+\ead{author@example.edu.cn}
+
+\author[xju]{Second Author}
+\affiliation[xju]{
+  organization={School of Computer Science and Technology, Xinjiang University},
+  city={Urumqi},
+  postcode={830046},
+  country={China}
+}
+
+\begin{abstract}
+% Phase 3: Fill 200-250 word 4-part abstract (Context -> Method -> Theory -> Verified Results).
+\end{abstract}
+
+\begin{highlights}
+\item Directional negative transfer and closed-loop EIV phantom bias are analyzed for heterogeneous UAV federated identification.
+\item A decoupled IV-HAC whitening and blind-subspace harmonic consensus gate achieves robust anisotropic matrix fusion.
+\item Fleet epistemic uncertainty (W-FleetUnc) enables causal online UAV fault detection without fault-labeled training samples.
+\item Validated across 448 synthetic multi-UAV scenarios, RflySim fault loops, ETH NeuroBEM quadrotors, and CMU ALFA fixed-wing flights.
+\end{highlights}
+
+\begin{keyword}
+Federated system identification \sep Instrumental variables \sep Anisotropic knowledge transfer \sep Fault diagnosis \sep Unmanned aerial vehicles \sep Excitation deficit
+\end{keyword}
+
+\end{frontmatter}
+
+\linenumbers
+
+\section{Introduction}
+% Section I: Engineering context -> directional excitation deficit -> negative transfer & EIV trap -> 3 core contributions.
+
+\section{Problem Formulation and Motivation}
+% Section II: Heterogeneous ARX dynamics, closed-loop excitation deficit, and naive federation failure (Fig. 2).
+
+\section{Proposed IV-A-FedSysID Framework and Theoretical Analysis}
+% Section III: L1-L4, Theorems 1-2, Decoupled IV-HAC (Theorem 3), Blind-Subspace Harmonic Consensus (Theorem 4 & Remark 4.1),
+% 2-Group EB & Plug-in Perturbation (Theorem 5), W-FleetUnc & Causal EWMA (Algorithm 1, Fig. 1).
+
+\section{Experimental Evaluation}
+% Section IV: Path A calibration & 12D benchmark (Fig. 3), Locked v7 448-group benchmark & RflySim fault/stress ablations (Fig. 4),
+% ETH NeuroBEM & CMU ALFA real-flight evaluations (Fig. 5), Unified ablation & measured overhead (Tables I-IV).
+
+\section{Discussion, Scope Boundaries, and Limitations}
+% Section V: Path A vs Path B, Remark 4.1 unobservable limit, strong AR(1) finite-sample coverage, RflyMAD Real audit, simulated clients.
+
+\section{Conclusion}
+% Section VI: Summary and future work.
+
+\appendix
+\section{Detailed Proofs of Lemmas L1--L4 and Theorems 1--5}
+% Complete step-by-step derivations from anisotropic_fedsysid_pilot_v1/核心定理严格证明_v3.md.
+
+\bibliographystyle{elsarticle-num}
+\bibliography{references}
+
+\end{document}

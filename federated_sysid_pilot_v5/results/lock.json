@@ -1,9 +1,0 @@
-{
-  "rules.json": "61c6860b99eeb6ade7af7c07e7b8debe8bc180b554c7c51c79fa30dd53dde368",
-  "probabilities.csv": "b0b6ad06af7831c7018fa4480d1da649694a035ea006f69dc3d73815b7f991cb",
-  "coefficients.npy": "3e982952520f80cb119df4330551deec80bfca603767265023a4fd3b994cac91",
-  "features.npy": "2ada9e7852b6dffbc60128c44beafe2a8feb6a9ba40461574882e474444f7e55",
-  "cases.csv": "dc75d557df489a2637ebf680d56dd9b85f1117dd3778ad3cebc82f47dc426956",
-  "members.csv": "3e2226ff2b8f1d080f992949b7449c74f46e505f45833625fe5338d823bf6300",
-  "development_labels.csv": "52ba82b73a0301497f43ccd85416282279d6a2fde9699dc72b82efd1809e3c50"
-}
