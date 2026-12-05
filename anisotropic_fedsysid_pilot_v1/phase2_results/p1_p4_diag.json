@@ -1,0 +1,25 @@
+{
+  "env": {
+    "os": "Windows 11",
+    "arch": "AMD64",
+    "python": "3.12.4",
+    "numpy": "2.5.1",
+    "threads": 1,
+    "note": "Single-thread host microbenchmark; not embedded flight-controller hardware timing."
+  },
+  "p1_d0_yaw_state_vs_donor": {
+    "at_yaw_tr_med": 2660.4,
+    "om_sum_yaw_tr_med": 1028821.6,
+    "om_over_at_yaw_med": 392.6,
+    "om_over_at_roll_med": 8.38,
+    "E_yaw_diag_med": 0.1322,
+    "E_roll_diag_med": 0.4813,
+    "Wb_yaw_weight_med": 0.2744
+  },
+  "p4_fused_wfleet_host_kernel_us": {
+    "med": 28.6,
+    "p95": 47.2,
+    "th_tr": 2.4359,
+    "n_steps": 2000
+  }
+}
