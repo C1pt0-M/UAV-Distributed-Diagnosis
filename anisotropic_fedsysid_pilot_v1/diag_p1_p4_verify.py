@@ -1,5 +1,6 @@
 """
-Read-only Verification for Audit P1 (d0 noise-floor vs donor precision dominance)
+Read-only Verification for Audit P1 (d0 noise-floor vs donor precision dominance
+with exact pre-gating E & W_b matching `robust_consensus_gate()`)
 and P4 (host 1-thread microbenchmark using ACTUAL fused W_fused + Sigma_wfleet
 + th_tr comparison + 3-frame confirmation state machine on real v7 data).
 
@@ -48,7 +49,7 @@ def main():
             e10.P_DIAG_36, need_iv=(k[1] == "local"),
         )
 
-    ratios_sum, ratios_e, top_eigs_E_blind = [], [], []
+    ratios_sum, wb_yaw_list, wb_roll_list, e_subspace_list, min_gates = [], [], [], [], []
     W_fus = np.zeros((36, 3))
     S_wf = np.zeros((3, 36, 36))
     X_ref, Y_ref, s2_tr = None, None, None
@@ -72,30 +73,58 @@ def main():
                 )
                 for b in dblks
             ]
-            w_hat, Sig_p, Sig_w = iv.anisotropic_federated_fusion(At, bt_v, l0, items, "robust_sum")
+
+            # Exact Stage-1 capping + IV-EB post-EB precisions (matches iv_afedsysid.py L724-L732)
+            M_cnt = len(items)
+            traces = np.array([max(0.0, float(np.trace(it["Aj"]))) for it in items], dtype=np.float64)
+            med_tr = float(np.median(traces)) if M_cnt >= 3 else 0.0
+            post_eb_items = []
+            for j, it in enumerate(items):
+                alpha = min(1.0, (1.35 * med_tr) / max(traces[j], 1e-12)) if (M_cnt >= 3 and med_tr > 1e-12) else 1.0
+                Om, rhs = iv.donor_precision_rhs(alpha * it["Aj"], alpha * it["bj"], it["delta_diag"])
+                post_eb_items.append(dict(Aj=Om, bj=rhs, delta_diag=np.zeros(At.shape[0]), th=it.get("th", None)))
+
+            # Exact PRE-GATING A_bar, S, E, W_b matching robust_consensus_gate() (iv_afedsysid.py L638-L650)
+            lam0_safe = np.maximum(l0, 1e-10)
+            A_bar_pre = np.mean([it["Aj"] for it in post_eb_items], axis=0) + np.diag(lam0_safe)
+            A_bar_pre = 0.5 * (A_bar_pre + A_bar_pre.T)
+            eb, Qb = np.linalg.eigh(A_bar_pre)
+            eb = np.maximum(eb, 1e-12)
+            S = (Qb / np.sqrt(eb)) @ Qb.T
+            E = 0.5 * (S @ At @ S + (S @ At @ S).T)
+            ee, Qe = np.linalg.eigh(E)
+            ee = np.maximum(ee, 0.0)
+            W_b = (Qe / (1.0 + 20.0 * ee)) @ Qe.T
+            W_b = 0.5 * (W_b + W_b.T)
+
+            # Actual Stage-2 gates and post-gating total fused donor precision
+            _, gates = iv.robust_consensus_gate(post_eb_items, At, l0, cap_mult=1e9)
+            min_gates.append(float(np.min(gates)))
+            Om_sum_post = sum(gates[j] * post_eb_items[j]["Aj"] for j in range(M_cnt))
+            Om_sum_post = 0.5 * (Om_sum_post + Om_sum_post.T)
+
+            # Cross-check against anisotropic_federated_fusion output
+            _, Sig_p, _ = iv.anisotropic_federated_fusion(At, bt_v, l0, items, "robust_sum")
             P_tot = np.linalg.inv(Sig_p)
-            Om_sum = 0.5 * ((P_tot - At - np.diag(l0)) + (P_tot - At - np.diag(l0)).T)
+            Om_check = 0.5 * ((P_tot - At - np.diag(l0)) + (P_tot - At - np.diag(l0)).T)
+            assert np.allclose(Om_sum_post[1:, 1:], Om_check[1:, 1:], rtol=1e-6, atol=1e-6)
 
             # Inspect yaw-state (positive gyro noise floor under Thm. 2) vs excited roll-state dominance
             yaw_state = [3, 6, 9, 12, 15]
             roll_state = [1, 4, 7, 10, 13]
             at_yaw_tr = float(np.trace(At[np.ix_(yaw_state, yaw_state)]))
-            om_yaw_tr = float(np.trace(Om_sum[np.ix_(yaw_state, yaw_state)]))
+            om_yaw_tr = float(np.trace(Om_sum_post[np.ix_(yaw_state, yaw_state)]))
             at_roll_tr = float(np.trace(At[np.ix_(roll_state, roll_state)]))
-            om_roll_tr = float(np.trace(Om_sum[np.ix_(roll_state, roll_state)]))
+            om_roll_tr = float(np.trace(Om_sum_post[np.ix_(roll_state, roll_state)]))
             ratios_sum.append((at_yaw_tr, om_yaw_tr, om_yaw_tr / max(at_yaw_tr, 1e-12),
                                at_roll_tr, om_roll_tr, om_roll_tr / max(at_roll_tr, 1e-12)))
 
-            # Check actual E = S A_t S restricted to yaw-state vs roll-state subspace
-            A_bar = Om_sum / len(dblks) + np.diag(np.maximum(l0, 1e-10))
-            A_bar = 0.5 * (A_bar + A_bar.T)
-            eb, Qb = np.linalg.eigh(A_bar)
-            S = (Qb / np.sqrt(np.maximum(eb, 1e-12))) @ Qb.T
-            E = 0.5 * (S @ At @ S + (S @ At @ S).T)
             e_yaw = float(np.mean(np.diag(E)[yaw_state]))
             e_roll = float(np.mean(np.diag(E)[roll_state]))
-            top_eigs_E_blind.append((e_yaw, e_roll))
-            ratios_e.append(float(1.0 / (1.0 + 20.0 * e_yaw)))
+            e_peak = float(np.max(ee))
+            e_subspace_list.append((e_yaw, e_roll, e_peak))
+            wb_yaw_list.append(float(np.mean(np.diag(W_b)[yaw_state])))
+            wb_roll_list.append(float(np.mean(np.diag(W_b)[roll_state])))
 
             if tgt == "T1":
                 for ax in range(3):
@@ -147,13 +176,17 @@ def main():
             note="Single-thread host microbenchmark; not embedded flight-controller hardware timing.",
         ),
         p1_d0_yaw_state_vs_donor=dict(
+            E_definition="Exact pre-gating E = S A_t S matching robust_consensus_gate() on post_eb_items (before Stage-2 gating g_j)",
+            min_stage2_gate_across_targets=round(float(np.min(min_gates)), 6),
             at_yaw_tr_med=round(float(np.median([x[0] for x in ratios_sum])), 1),
-            om_sum_yaw_tr_med=round(float(np.median([x[1] for x in ratios_sum])), 1),
+            om_sum_post_yaw_tr_med=round(float(np.median([x[1] for x in ratios_sum])), 1),
             om_over_at_yaw_med=round(float(np.median([x[2] for x in ratios_sum])), 1),
             om_over_at_roll_med=round(float(np.median([x[5] for x in ratios_sum])), 2),
-            E_yaw_diag_med=round(float(np.median([x[0] for x in top_eigs_E_blind])), 4),
-            E_roll_diag_med=round(float(np.median([x[1] for x in top_eigs_E_blind])), 4),
-            Wb_yaw_weight_med=round(float(np.median(ratios_e)), 4),
+            E_pre_gate_yaw_diag_med=round(float(np.median([x[0] for x in e_subspace_list])), 4),
+            E_pre_gate_roll_diag_med=round(float(np.median([x[1] for x in e_subspace_list])), 4),
+            E_pre_gate_max_eig_med=round(float(np.median([x[2] for x in e_subspace_list])), 4),
+            Wb_pre_gate_yaw_diag_med=round(float(np.median(wb_yaw_list)), 4),
+            Wb_pre_gate_roll_diag_med=round(float(np.median(wb_roll_list)), 4),
         ),
         p4_fused_wfleet_host_kernel_us=dict(
             med=round(float(np.median(step_us)), 2),

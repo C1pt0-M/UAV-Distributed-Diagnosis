@@ -66,7 +66,7 @@
         <mxCell id="42" value="&lt;b&gt;W-FleetUnc Variance Normalization&lt;/b&gt;&lt;br/&gt;z&lt;sub&gt;t&lt;/sub&gt;&lt;sup&gt;2&lt;/sup&gt; = r&lt;sub&gt;t&lt;/sub&gt;&lt;sup&gt;2&lt;/sup&gt; / (σ̂&lt;sub&gt;0&lt;/sub&gt;&lt;sup&gt;2&lt;/sup&gt; + φ&lt;sub&gt;t&lt;/sub&gt;&lt;sup&gt;⊤&lt;/sup&gt;Σ&lt;sub&gt;wfleet&lt;/sub&gt;φ&lt;sub&gt;t&lt;/sub&gt;)&lt;br/&gt;Suppresses false alarms on unseen&lt;br/&gt;maneuvers &amp;amp; cold-start regimes" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#7e5a9b;strokeWidth=1.3;fontSize=11;fontFamily=Helvetica;fontColor=#111827;" vertex="1" parent="40">
           <mxGeometry x="20" y="168" width="230" height="96" as="geometry" />
         </mxCell>
-        <mxCell id="43" value="&lt;b&gt;Causal EWMA + A3 Gust Guard&lt;/b&gt;&lt;br/&gt;Zero-leakage training threshold th&lt;sub&gt;tr&lt;/sub&gt;&lt;br/&gt;3-frame confirmation alarm&lt;br/&gt;&lt;b&gt;28.6 μs/step (host kernel)&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d8c6e3;strokeColor=#5b3778;strokeWidth=1.4;fontSize=11;fontFamily=Helvetica;fontColor=#111827;" vertex="1" parent="40">
+        <mxCell id="43" value="&lt;b&gt;Causal EWMA + A3 Gust Guard&lt;/b&gt;&lt;br/&gt;Zero-leakage training threshold th&lt;sub&gt;tr&lt;/sub&gt;&lt;br/&gt;3-frame confirmation alarm&lt;br/&gt;&lt;b&gt;10.4–27.8 μs/step (host kernel)&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d8c6e3;strokeColor=#5b3778;strokeWidth=1.4;fontSize=11;fontFamily=Helvetica;fontColor=#111827;" vertex="1" parent="40">
           <mxGeometry x="20" y="296" width="230" height="96" as="geometry" />
         </mxCell>
 
